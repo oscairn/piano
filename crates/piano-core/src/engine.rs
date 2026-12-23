@@ -1,0 +1,727 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The piano around its notes: dampers and pedals, the open strings, the soundboard, the noises of the mechanism and
+//! the voice limit.
+
+use crate::eq::{Eq, Settings};
+use crate::math::{cos, exp, exp2f, gain, powf, sin};
+use crate::model::{Damper, Model, BOARD_MODES};
+use crate::modes::{fold, retune, Lane, State, Sum, Turn, LANES};
+use crate::source::{Source, Strike};
+use crate::strings::{partial_hz, partial_loss, radiation, Modeled, StringTables};
+use crate::{CHUNK, FIRST_KEY, KEYS};
+use alloc::boxed::Box;
+use alloc::vec;
+use core::f64::consts::{LN_10, TAU};
+
+/// The open strings: eight modes a key, sixteen below the first key that has only eight.
+const LONG_KEYS: usize = 24;
+const OPEN_GROUPS: usize = KEYS + LONG_KEYS;
+const BOARD_GROUPS: usize = BOARD_MODES / LANES;
+/// How strongly the bridge moves another key's strings, a second.
+const BRIDGE: f64 = 0.55;
+/// The soundboard's resonances against the sound that leaves it directly.
+const BOARD: f32 = 0.5;
+/// A newton of the hammer's blow at the soundboard.
+const KNOCK: f32 = 1.0 / 900.0;
+/// Below this (-120 dB) open strings and soundboard are at rest.
+const REST: f32 = 1.0e-6;
+/// Seconds: a note ended early, a damper's fall, and parameters on their way.
+const FADE: f32 = 0.003;
+const DAMPER_FALL: f32 = 0.012;
+const GLIDE: f32 = 0.01;
+/// Where the mechanism's noise begins.
+const SEED: u32 = 0x9e37_79b9;
+/// The hammer's speed at velocities 0 and 1, m/s.
+const SLOWEST: f32 = 0.28;
+const FASTEST: f32 = 5.5;
+
+/// The parameters, as a player sees them. Ratios are 1 at the model's own value, decibels 0; -60 dB is off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Params {
+    pub level_db: f32,
+    /// Notes at once, at most.
+    pub polyphony: usize,
+    pub fine_tune_cents: f32,
+    /// -1 (soft touches louder) to 1 (softer).
+    pub velocity_curve: f32,
+    /// -1 to 1.
+    pub hardness: f32,
+    pub strike_point: f32,
+    pub knock_db: f32,
+    pub detune: f32,
+    pub decay: f32,
+    pub stretch: f32,
+    pub resonance_db: f32,
+    pub board_db: f32,
+    pub board_decay: f32,
+    pub width: f32,
+    pub pedal_resonance_db: f32,
+    /// Where the pedal half lifts the dampers, against the model's place: -0.5 to 0.5.
+    pub half_pedal: f32,
+    pub soft_depth: f32,
+    pub damper_noise_db: f32,
+    pub pedal_noise_db: f32,
+    /// -1 (dark) to 1 (bright).
+    pub tone: f32,
+    pub low_db: f32,
+    pub mid_db: f32,
+    pub mid_hz: f32,
+    pub high_db: f32,
+}
+
+impl Default for Params {
+    fn default() -> Params {
+        Params {
+            level_db: 0.0,
+            polyphony: 64,
+            fine_tune_cents: 0.0,
+            velocity_curve: 0.0,
+            hardness: 0.0,
+            strike_point: 1.0,
+            knock_db: 0.0,
+            detune: 1.0,
+            decay: 1.0,
+            stretch: 1.0,
+            resonance_db: 0.0,
+            board_db: 0.0,
+            board_decay: 1.0,
+            width: 1.0,
+            pedal_resonance_db: 0.0,
+            half_pedal: 0.0,
+            soft_depth: 1.0,
+            damper_noise_db: 0.0,
+            pedal_noise_db: 0.0,
+            tone: 0.0,
+            low_db: 0.0,
+            mid_db: 0.0,
+            mid_hz: 1000.0,
+            high_db: 0.0,
+        }
+    }
+}
+
+/// An open string's modes: their turn in tune, the angle it is made of, and the bridge's push.
+#[derive(Clone, Copy, Default)]
+struct Open {
+    turn: Turn,
+    angle: Lane,
+    push: Lane,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BoardGroup {
+    /// Without its loss, which a parameter scales.
+    turn: Turn,
+    loss: Lane,
+    left: Lane,
+    right: Lane,
+}
+
+/// A model worked out for a sample rate, off the audio thread.
+pub struct Prepared<S: Source> {
+    notes: S::Tables,
+    open: [Open; OPEN_GROUPS],
+    board: [BoardGroup; BOARD_GROUPS],
+    stretch: [f32; KEYS],
+    /// What a damper that lies on the strings takes off a sample.
+    damping: [f32; KEYS],
+    damper: Damper,
+    knock: f32,
+    rate: f32,
+}
+
+/// The open-string groups of a key.
+#[inline]
+fn open_groups(key: usize) -> core::ops::Range<usize> {
+    if key < LONG_KEYS {
+        2 * key..2 * key + 2
+    } else {
+        key + LONG_KEYS..key + LONG_KEYS + 1
+    }
+}
+
+pub fn prepare(model: &Model, rate: f64) -> Box<Prepared<Modeled>> {
+    let dt = 1.0 / rate;
+    let mut open = [Open::default(); OPEN_GROUPS];
+    let mut stretch = [0.0; KEYS];
+    let mut damping = [0.0; KEYS];
+    for key in 0..KEYS {
+        let midi = f32::from(FIRST_KEY) + key as f32;
+        stretch[key] = model.stretch.linear(midi) as f32;
+        damping[key] = (3.0 * LN_10 * dt / model.damper.time.ratio(midi)) as f32;
+        for (g, group) in open_groups(key).enumerate() {
+            for i in 0..LANES {
+                let n = g * LANES + i + 1;
+                let hz = partial_hz(model, key, n);
+                if n > model.strings.partials || hz > 0.42 * rate {
+                    continue;
+                }
+                let radius = exp(-partial_loss(model, key, hz) * dt);
+                let o = &mut open[group];
+                o.angle[i] = (TAU * hz * dt) as f32;
+                o.turn.c[i] = (radius * cos(TAU * hz * dt)) as f32;
+                o.turn.s[i] = (radius * sin(TAU * hz * dt)) as f32;
+                // The bridge moves with what is heard of it, so what the air does not take was never lost.
+                o.push[i] = (BRIDGE * dt * (0.3 + 0.7 * radiation(hz))) as f32;
+            }
+        }
+    }
+    let mut board = [BoardGroup::default(); BOARD_GROUPS];
+    for (n, m) in model.board.modes[..model.board.len].iter().enumerate() {
+        let angle = TAU * f64::from(m.hz) * dt;
+        if f64::from(m.hz) > 0.42 * rate {
+            continue;
+        }
+        let (b, i) = (&mut board[n / LANES], n % LANES);
+        b.turn.c[i] = cos(angle) as f32;
+        b.turn.s[i] = sin(angle) as f32;
+        b.loss[i] = (3.0 * LN_10 * dt / f64::from(m.decay)) as f32;
+        b.left[i] = m.left;
+        b.right[i] = m.right;
+    }
+    Box::new(Prepared {
+        notes: StringTables::new(model, rate),
+        open,
+        board,
+        stretch,
+        damping,
+        damper: model.damper,
+        knock: gain(model.hammer.knock) * KNOCK,
+        rate: rate as f32,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Key {
+    held: bool,
+    /// Caught by the sostenuto pedal.
+    caught: bool,
+    /// 1 with the damper off the string, falling to 0 as it lands.
+    lift: f32,
+    /// The voice is a note the host counts, until its end is told.
+    active: bool,
+    /// Ending early.
+    fading: bool,
+    volume: f32,
+    gain: f32,
+    /// The voice's peak in the last run.
+    peak: f32,
+}
+
+const KEY: Key = Key { held: false, caught: false, lift: 0.0, active: false, fading: false, volume: 1.0, gain: 1.0, peak: 0.0 };
+
+/// The levels that glide.
+const LEVEL: usize = 0;
+const RESONANCE: usize = 1;
+const PEDAL_RESONANCE: usize = 2;
+const BOARD_LEVEL: usize = 3;
+const WIDTH: usize = 4;
+const LOW: usize = 5;
+const MID: usize = 6;
+const MID_HZ: usize = 7;
+const HIGH: usize = 8;
+const PEDAL: usize = 9;
+const GLIDING: usize = 10;
+
+pub(crate) fn next_random(mut x: u32) -> u32 {
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^ x << 5
+}
+
+/// A piano. `S` is where its notes come from; see [`Source`].
+pub struct Engine<S: Source = Modeled> {
+    model: Box<Prepared<S>>,
+    /// The model to change to, and the one changed from until [`Engine::retired`] takes it.
+    next: Option<Box<Prepared<S>>>,
+    old: Option<Box<Prepared<S>>>,
+    source: S,
+    keys: [Key; KEYS],
+    /// Each voice's last run, so that an open string can be driven by every note but its own key's.
+    own: Box<[[f32; CHUNK]]>,
+    open: [State; OPEN_GROUPS],
+    open_turn: [Turn; OPEN_GROUPS],
+    /// A bit a group that sounds.
+    open_live: u128,
+    /// The fine tuning and stretch the open strings have.
+    tuned: (f32, f32),
+    board: [State; BOARD_GROUPS],
+    board_live: bool,
+    eq: Eq,
+    /// Pedal positions, 0 to 1.
+    sustain: f32,
+    sostenuto: bool,
+    soft: f32,
+    /// Noise envelopes: a damper landing, the pedal's action.
+    damper_noise: f32,
+    pedal_noise: f32,
+    noise_low: f32,
+    random: u32,
+    glide: [f32; GLIDING],
+    /// Nothing sounds: the next run starts from the parameters as they are.
+    idle: bool,
+    /// Something was played or let go since the last run.
+    wake: bool,
+    /// A model took over from a sounding one: the next run fades in.
+    enter: bool,
+    limit: usize,
+}
+
+impl Prepared<Modeled> {
+    /// The memory [`prepare`] allocates.
+    pub const BYTES: usize = size_of::<Self>() + StringTables::HEAP;
+}
+
+impl Engine<Modeled> {
+    /// The memory [`Engine::new`] allocates, with the engine itself.
+    pub const BYTES: usize = size_of::<Self>() + KEYS * CHUNK * size_of::<f32>() + Modeled::HEAP;
+}
+
+impl<S: Source> Engine<S> {
+    pub fn new(model: Box<Prepared<S>>) -> Engine<S> {
+        let rate = model.rate;
+        let mut e = Engine {
+            model,
+            next: None,
+            old: None,
+            source: S::new(),
+            keys: [KEY; KEYS],
+            own: vec![[0.0; CHUNK]; KEYS].into_boxed_slice(),
+            open: [State::default(); OPEN_GROUPS],
+            open_turn: [Turn::default(); OPEN_GROUPS],
+            open_live: 0,
+            tuned: (0.0, 0.0),
+            board: [State::default(); BOARD_GROUPS],
+            board_live: false,
+            eq: Eq::new(rate),
+            sustain: 0.0,
+            sostenuto: false,
+            soft: 0.0,
+            damper_noise: 0.0,
+            pedal_noise: 0.0,
+            noise_low: 0.0,
+            random: SEED,
+            glide: [0.0; GLIDING],
+            idle: true,
+            wake: false,
+            enter: false,
+            limit: KEYS,
+        };
+        e.reset();
+        e
+    }
+
+    /// Everything as [`Engine::new`] left it but the model: silent, pedals up.
+    pub fn reset(&mut self) {
+        self.source.reset();
+        self.keys = [KEY; KEYS];
+        self.open = [State::default(); OPEN_GROUPS];
+        self.open_live = 0;
+        self.board = [State::default(); BOARD_GROUPS];
+        self.board_live = false;
+        self.eq = Eq::new(self.model.rate);
+        self.sustain = 0.0;
+        self.sostenuto = false;
+        self.soft = 0.0;
+        self.damper_noise = 0.0;
+        self.pedal_noise = 0.0;
+        self.noise_low = 0.0;
+        self.random = SEED;
+        self.idle = true;
+        self.wake = false;
+        self.enter = false;
+        self.change_model();
+    }
+
+    /// Plays `model` from the next run on, after a fade of a run's length if something sounds. Strings already struck
+    /// keep the model they were struck with. The model must be prepared for the same sample rate. Frees nothing as
+    /// long as no other [`Engine::is_changing`] and the last one replaced was taken with [`Engine::retired`].
+    pub fn set_model(&mut self, model: Box<Prepared<S>>) {
+        self.next = Some(model);
+        if self.idle {
+            self.change_model();
+        }
+    }
+    /// A model given to [`Engine::set_model`] still waits for its run.
+    pub fn is_changing(&self) -> bool {
+        self.next.is_some()
+    }
+    /// The model no longer used, for another thread to free.
+    pub fn retired(&mut self) -> Option<Box<Prepared<S>>> {
+        self.old.take()
+    }
+    fn change_model(&mut self) {
+        if let Some(next) = self.next.take() {
+            self.old = Some(core::mem::replace(&mut self.model, next));
+        }
+        self.tuned.0 = f32::NAN; // the open strings are tuned again
+    }
+
+    /// Strikes `key` (0 is A0) with a velocity of 0 to 1. A key that still sounds is the same voice, struck again.
+    /// Gives up another voice when there are as many as allowed.
+    pub fn strike(&mut self, key: usize, velocity: f32, p: &Params) {
+        if key >= KEYS {
+            return;
+        }
+        if !self.keys[key].active || self.keys[key].fading {
+            self.keep(p.polyphony.min(self.limit).max(1) - 1);
+        }
+        let k = &mut self.keys[key];
+        self.wake = true;
+        if k.active {
+            // What is left of a fade, or of a volume, becomes the string's own motion.
+            self.source.scale(key, k.gain);
+        }
+        let touch = powf(velocity.clamp(0.0, 1.0), exp2f(p.velocity_curve * 1.2));
+        *k = Key { held: true, active: true, lift: 1.0, caught: k.caught, peak: touch, ..KEY };
+        let soft = self.soft * p.soft_depth;
+        let cents = p.fine_tune_cents + p.stretch * self.model.stretch[key];
+        let strike = Strike {
+            // The soft pedal shifts the action: fewer strings struck, by the felt's softer side.
+            speed: SLOWEST * powf(FASTEST / SLOWEST, touch) * (1.0 - 0.25 * soft),
+            hardness: exp2f(4.0 * p.hardness - 1.6 * soft),
+            strike_point: p.strike_point,
+            detune: p.detune,
+            decay: p.decay,
+            tune: exp2f(cents / 1200.0),
+            soft,
+        };
+        self.source.strike(key, &self.model.notes, &strike);
+    }
+    /// The key comes up. Its damper falls unless a pedal holds it.
+    pub fn release(&mut self, key: usize, p: &Params) {
+        self.wake = true;
+        let Some(k) = self.keys.get_mut(key) else { return };
+        if !core::mem::take(&mut k.held) || k.caught {
+            return;
+        }
+        let lands = FIRST_KEY + key as u8 <= self.model.damper.highest;
+        if lands && self.pedal_lift(p) < 0.5 {
+            self.damper_noise += (0.35 + (2.0 * self.keys[key].peak).min(0.65)) * gain(p.damper_noise_db);
+        }
+    }
+    /// Ends the key's voice within 3 ms, held or not.
+    pub fn choke(&mut self, key: usize) {
+        if let Some(k) = self.keys.get_mut(key).filter(|k| k.active) {
+            k.fading = true;
+            self.wake = true;
+        }
+    }
+    /// The voice's volume, 1 for its own.
+    pub fn set_volume(&mut self, key: usize, volume: f32) {
+        if let Some(k) = self.keys.get_mut(key) {
+            k.volume = volume;
+        }
+    }
+    /// The sustain pedal, 0 (up) to 1.
+    pub fn set_sustain(&mut self, position: f32, p: &Params) {
+        self.pedal_noise += (position - self.sustain).abs() * gain(p.pedal_noise_db);
+        self.sustain = position;
+        self.wake = true;
+    }
+    /// The sostenuto pedal, which keeps the dampers of the keys held as it goes down off their strings.
+    pub fn set_sostenuto(&mut self, down: bool) {
+        if down != self.sostenuto {
+            self.sostenuto = down;
+            for k in &mut self.keys {
+                k.caught = down && k.held;
+            }
+        }
+    }
+    /// The soft pedal, 0 to 1, for the notes struck from now on.
+    pub fn set_soft(&mut self, position: f32) {
+        self.soft = position;
+    }
+    pub fn release_all(&mut self, p: &Params) {
+        for key in 0..KEYS {
+            self.release(key, p);
+        }
+    }
+    pub fn choke_all(&mut self) {
+        for key in 0..KEYS {
+            self.choke(key);
+        }
+    }
+
+    /// The most voices from now on, whatever the polyphony parameter allows; those past it fade.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit.clamp(1, KEYS);
+        self.keep(self.limit);
+    }
+    /// The voices that sound, fading ones included, as `(key, peak)`.
+    pub fn voices(&self) -> impl Iterator<Item = (usize, f32)> + '_ {
+        self.keys.iter().enumerate().filter(|(_, k)| k.active).map(|(i, k)| (i, k.peak))
+    }
+    /// Fades voices until at most `most` go on: damped ones first, then those a pedal keeps, then those of held keys;
+    /// the quietest of each first.
+    fn keep(&mut self, most: usize) {
+        let mut playing = self.keys.iter().filter(|k| k.active && !k.fading).count();
+        while playing > most {
+            let rank = |k: &Key| (u8::from(k.lift > 0.0) + u8::from(k.held || k.caught), k.peak);
+            let least = self.keys.iter_mut().filter(|k| k.active && !k.fading).min_by(|a, b| {
+                let (a, b) = (rank(a), rank(b));
+                a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+            });
+            if let Some(k) = least {
+                k.fading = true;
+                self.wake = true;
+            }
+            playing -= 1;
+        }
+    }
+
+    /// Nothing sounds, and nothing will until something is played.
+    pub fn is_silent(&self) -> bool {
+        self.idle && !self.wake
+    }
+
+    fn pedal_lift(&self, p: &Params) -> f32 {
+        let d = &self.model.damper;
+        ((self.sustain - d.start - p.half_pedal) / (d.end - d.start)).clamp(0.0, 1.0)
+    }
+
+    /// Writes the next samples. `ended` is told each voice that ended, and by which sample.
+    pub fn render(&mut self, p: &Params, left: &mut [f32], right: &mut [f32], mut ended: impl FnMut(usize, usize)) {
+        let mut done = 0;
+        for (l, r) in left.chunks_mut(CHUNK).zip(right.chunks_mut(CHUNK)) {
+            let at = done + l.len();
+            done = at;
+            self.run(p, l, r, &mut |key| ended(key, at));
+        }
+    }
+
+    fn run(&mut self, p: &Params, left: &mut [f32], right: &mut [f32], ended: &mut impl FnMut(usize)) {
+        let n = left.len();
+        let seconds = n as f32 / self.model.rate;
+        let mut to = [0.0; GLIDING];
+        to[LEVEL] = gain(p.level_db);
+        to[RESONANCE] = gain(p.resonance_db);
+        to[PEDAL_RESONANCE] = gain(p.pedal_resonance_db);
+        to[BOARD_LEVEL] = gain(p.board_db);
+        to[WIDTH] = p.width;
+        to[LOW] = p.low_db - 6.0 * p.tone;
+        to[MID] = p.mid_db;
+        to[MID_HZ] = p.mid_hz;
+        to[HIGH] = p.high_db + 6.0 * p.tone;
+        to[PEDAL] = self.pedal_lift(p);
+        if self.is_silent() {
+            self.glide = to;
+            left.fill(0.0);
+            right.fill(0.0);
+            return;
+        }
+        self.wake = false;
+        if core::mem::take(&mut self.idle) {
+            self.glide = to;
+        }
+        let was = self.glide;
+        let step = (seconds / GLIDE).min(1.0);
+        for (now, to) in self.glide.iter_mut().zip(to) {
+            *now += (to - *now) * step;
+            // Arrive, so that what is constant costs nothing.
+            if (to - *now).abs() < 1.0e-4 * (1.0 + to.abs()) {
+                *now = to;
+            }
+        }
+        let pedal = self.glide[PEDAL];
+
+        // The notes, each alone in `own`, then together at the bridge.
+        let mut bridge = [0.0; CHUNK];
+        let bridge = &mut bridge[..n];
+        let mut knock = [0.0; CHUNK];
+        let knock = &mut knock[..n];
+        left.fill(0.0);
+        right.fill(0.0);
+        let curve = self.model.damper.curve;
+        let undamped_from = usize::from(self.model.damper.highest + 1 - FIRST_KEY);
+        let pedaled = powf(1.0 - pedal, curve);
+        let mut damping = [1.0; KEYS];
+        let mut any = false;
+        for key in 0..KEYS {
+            let k = &mut self.keys[key];
+            k.lift = if k.held || k.caught || key >= undamped_from { 1.0 } else { (k.lift - seconds / DAMPER_FALL).max(0.0) };
+            let lies = if k.lift <= pedal { pedaled } else { powf(1.0 - k.lift, curve) };
+            k.lift = k.lift.max(pedal);
+            damping[key] = 1.0 - self.model.damping[key] * lies;
+            if !k.active {
+                continue;
+            }
+            let own = &mut self.own[key][..n];
+            own.fill(0.0);
+            let sounds = self.source.render(key, damping[key], own, knock);
+            any |= sounds;
+            let from = k.gain;
+            k.gain = if k.fading { (from - seconds / FADE).max(0.0) } else { from + (k.volume - from) * (seconds / FADE).min(1.0) };
+            let slope = (k.gain - from) / n as f32;
+            // Low strings to the left, as the player sits.
+            let place = 0.35 * (key as f32 / (KEYS - 1) as f32 * 2.0 - 1.0);
+            let mut peak = 0.0f32;
+            for i in 0..n {
+                let x = own[i] * (from + slope * (i + 1) as f32);
+                own[i] = x;
+                bridge[i] += x;
+                left[i] += x * (1.0 - place);
+                right[i] += x * (1.0 + place);
+                peak = peak.max(x.abs());
+            }
+            k.peak = peak;
+            let faded = k.fading && k.gain == 0.0;
+            if faded || (!sounds && !k.held) {
+                self.source.scale(key, 0.0);
+                *k = Key { lift: k.lift, caught: k.caught, ..KEY };
+                ended(key);
+            }
+        }
+
+        self.answer(p, &damping, pedal, bridge, left, right);
+        self.board(p, bridge, knock, left, right, was[BOARD_LEVEL]);
+
+        let g = self.glide;
+        self.eq.run(Settings { low_db: g[LOW], mid_db: g[MID], mid_hz: g[MID_HZ], high_db: g[HIGH] }, left, right);
+        // A model waiting to be played: out in this run, in again in the next.
+        let (from, to) = (if core::mem::take(&mut self.enter) { 0.0 } else { was[LEVEL] }, if self.next.is_some() { 0.0 } else { g[LEVEL] });
+        let slope = (to - from) / n as f32;
+        for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+            let level = from + slope * (i + 1) as f32;
+            let (mid, side) = (0.5 * (*l + *r), 0.5 * (*l - *r) * g[WIDTH]);
+            *l = (mid + side) * level;
+            *r = (mid - side) * level;
+        }
+        if self.next.is_some() {
+            self.change_model();
+            self.enter = true;
+        }
+        self.idle = !any && self.open_live == 0 && !self.board_live && self.damper_noise + self.pedal_noise == 0.0;
+        if self.idle {
+            // As a new instrument: what is played next sounds the same however long this one has played.
+            self.enter = false;
+            self.random = SEED;
+            self.eq.clear();
+        }
+    }
+
+    /// The open strings answer the notes at the bridge; what they sound joins it, but never drives them again.
+    fn answer(&mut self, p: &Params, damping: &[f32; KEYS], pedal: f32, bridge: &mut [f32], left: &mut [f32], right: &mut [f32]) {
+        let level = self.glide[RESONANCE] * (1.0 + (self.glide[PEDAL_RESONANCE] - 1.0) * pedal);
+        let tuning = (p.fine_tune_cents, p.stretch);
+        if self.tuned != tuning {
+            for key in 0..KEYS {
+                let ratio = exp2f((tuning.0 + tuning.1 * self.model.stretch[key]) / 1200.0);
+                for g in open_groups(key) {
+                    let (o, turn) = (&self.model.open[g], &mut self.open_turn[g]);
+                    for i in 0..LANES {
+                        (turn.c[i], turn.s[i]) = retune(o.turn.c[i], o.turn.s[i], o.angle[i], ratio);
+                    }
+                }
+            }
+            self.tuned = tuning;
+        }
+        let n = bridge.len();
+        let driven = bridge.iter().any(|x| *x != 0.0);
+        let mut sum: [[Sum; CHUNK]; 2] = [[[0.0; 4]; CHUNK]; 2];
+        let mut others = [0.0; CHUNK];
+        for key in 0..KEYS {
+            let k = &self.keys[key];
+            let drive = if k.lift <= 0.0 || !driven {
+                None
+            } else if k.active {
+                for i in 0..n {
+                    others[i] = bridge[i] - self.own[key][i];
+                }
+                Some(&others[..n])
+            } else {
+                Some(&bridge[..n])
+            };
+            // Two sides are enough to place them.
+            let sum = &mut sum[usize::from(key >= 40)][..n];
+            for g in open_groups(key) {
+                let live = self.open_live & 1 << g != 0;
+                let (state, turn) = (&mut self.open[g], &self.open_turn[g]);
+                match drive {
+                    Some(drive) => state.answer(turn, damping[key], &self.model.open[g].push, drive, sum),
+                    None if live => state.ring(turn, damping[key], sum),
+                    None => continue,
+                }
+                if state.peak() < REST {
+                    // Pushed as softly as this, it would never get anywhere.
+                    *state = State::default();
+                    self.open_live &= !(1 << g);
+                } else {
+                    self.open_live |= 1 << g;
+                }
+            }
+        }
+        if self.open_live != 0 {
+            for i in 0..n {
+                let (low, high) = (fold(&sum[0][i]) * level, fold(&sum[1][i]) * level);
+                bridge[i] += low + high;
+                left[i] += 1.2 * low + 0.8 * high;
+                right[i] += 0.8 * low + 1.2 * high;
+            }
+        }
+    }
+
+    /// The soundboard rings with the bridge, the hammers' blows and the mechanism's noises.
+    fn board(&mut self, p: &Params, bridge: &mut [f32], knock: &[f32], left: &mut [f32], right: &mut [f32], was: f32) {
+        let blow = self.model.knock * gain(p.knock_db);
+        for (x, k) in bridge.iter_mut().zip(knock) {
+            *x += k * blow;
+        }
+        if self.damper_noise + self.pedal_noise > 0.0 {
+            let rate = self.model.rate;
+            let (damper_fall, pedal_fall) = (1.0 - 55.0 / rate, 1.0 - 14.0 / rate);
+            let color = (TAU as f32 * 900.0 / rate).min(1.0);
+            for x in bridge.iter_mut() {
+                self.random = next_random(self.random);
+                let white = self.random as i32 as f32 * (1.0 / 2_147_483_648.0);
+                self.noise_low += (white * (0.030 * self.damper_noise + 0.022 * self.pedal_noise) - self.noise_low) * color;
+                self.damper_noise *= damper_fall;
+                self.pedal_noise *= pedal_fall;
+                *x += self.noise_low;
+            }
+            if self.damper_noise + self.pedal_noise < 1.0e-5 {
+                (self.damper_noise, self.pedal_noise, self.noise_low) = (0.0, 0.0, 0.0);
+            }
+        }
+        if !self.board_live && bridge.iter().all(|x| *x == 0.0) {
+            return;
+        }
+        let n = bridge.len();
+        let mut sums: [[Sum; CHUNK]; 2] = [[[0.0; 4]; CHUNK]; 2];
+        let [to_left, to_right] = &mut sums;
+        self.board_live = false;
+        for (state, b) in self.board.iter_mut().zip(&self.model.board) {
+            let (mut radius, mut push) = ([0.0; LANES], [0.0; LANES]);
+            for i in 0..LANES {
+                let x = b.loss[i] / p.board_decay;
+                radius[i] = 1.0 - x + 0.5 * x * x;
+                // At its own frequency a mode then rises to the level of what drives it.
+                push[i] = 2.0 * x;
+            }
+            let turn = b.turn.scaled(&radius);
+            let mut s = *state;
+            for i in 0..n {
+                s.step(&turn);
+                for j in 0..LANES {
+                    s.v[j] += push[j] * bridge[i];
+                }
+                for j in 0..4 {
+                    to_left[i][j] += s.w[j] * b.left[j] + s.w[j + 4] * b.left[j + 4];
+                    to_right[i][j] += s.w[j] * b.right[j] + s.w[j + 4] * b.right[j + 4];
+                }
+            }
+            if s.peak() < REST {
+                s = State::default();
+            } else {
+                self.board_live = true;
+            }
+            *state = s;
+        }
+        let slope = (self.glide[BOARD_LEVEL] - was) / n as f32;
+        for i in 0..n {
+            let level = BOARD * (was + slope * (i + 1) as f32);
+            left[i] += fold(&to_left[i]) * level;
+            right[i] += fold(&to_right[i]) * level;
+        }
+    }
+}

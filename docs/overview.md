@@ -1,29 +1,28 @@
 # Oscairn Piano
 
-> **Status: Planned** — Oscairn Piano is currently in design and planning. Follow progress on the [roadmap issue](https://github.com/oscairn/piano/issues/1).
+> **Status: In development** — the built-in modeled piano plays; it has no release yet. Hybrid and sampled pianos are planned. Follow progress on the [roadmap issue](https://github.com/oscairn/piano/issues/1).
 
-Oscairn Piano (`org.oscairn.piano`) is a planned physically modeled, hybrid, and sampled acoustic piano instrument for Oscairn.
+Oscairn Piano (`org.oscairn.piano`) is an acoustic piano for Oscairn whose sound is computed from its hammers, strings and soundboard, with no samples to download.
 
-## What it will do
+## How it plays
 
-Oscairn Piano is being designed to cover solo concert grand, studio upright, and stage piano roles with expressive acoustic realism:
+- **Touch** — velocity changes the tone and not only the volume: the felt hammer hardens as it strikes faster, without steps between layers.
+- **Strings that answer** — hold a chord silently and strike another, and the held strings ring with it. With the sustain pedal down, every open string does.
+- **Pedals** — sustain with half-pedaling (from a pedal that sends it), sostenuto, and a continuous soft pedal. Pressing the sustain pedal again while a note dies away catches what is left.
+- **Mechanism** — the hammer's knock, dampers falling and the pedal's action each have a level of their own.
 
-- **Concert grands & intimate uprights** — responsive dynamic range from delicate pianissimo to singing fortissimo.
-- **Zero-download physical modeling** — a built-in physically modeled piano that loads instantly and runs cleanly on both desktop and embedded hardware.
-- **Hybrid & sampled expansions** — support for detailed multi-velocity sampled and hybrid acoustic pianos when you want specific recorded instruments.
+## Shaping the sound
 
-## How it will work
+The panel has a page each for the piano as a whole, Hammer, Strings, Soundboard, Pedals and Tone. Every parameter is described in [parameters](parameters.md).
 
-Oscairn Piano will bring acoustic string, hammer, and soundboard behavior together with Oscairn's sample-streaming architecture:
+## Models
 
-- **Physical modeling core** — models hammer strike dynamics, string vibration, sympathetic resonance, damper pedal behavior, and soundboard body character with zero sample downloads required.
-- **Hybrid & sampled playback** — pairs physical resonance modeling with Oscairn `.osp`/`.owf` sample and waveform assets stored alongside model items for full sampled piano libraries.
+The built-in model, **Oscairn**, is a neutral grand. More modeled pianos can be installed as model packages under `Items/org.oscairn.piano.model/` and chosen with the Model picker; [models](models.md) describes the format. (Electric pianos live in the companion [Oscairn EP](https://oscairn.org/docs/instruments-and-effects/ep/) instrument.)
 
-## Models & customization
+## Planned
 
-Oscairn Piano will ship with a built-in **Oscairn** physical-modeling default so it works out of the box with no extra downloads.
-
-Additional acoustic piano characters — modeled, hybrid, or sampled — will install as RFC 0052 model packages under `Items/org.oscairn.piano.model/`. (Electric pianos live in the companion [Oscairn EP](https://oscairn.org/docs/instruments-and-effects/ep/) instrument.)
+- **Hybrid and sampled pianos** — recorded notes from Oscairn `.osp`/`.owf` assets, with or without the modeled resonance.
+- **Lid positions and duplex strings.**
 
 ## Further reading
 

@@ -1,0 +1,73 @@
+{
+  "format": "oscairn.layout",
+  "version": 1,
+  "screen": {"mode": "full", "min": {"width": 640, "height": 340}},
+  "pages": [
+    {
+      "id": "piano",
+      "title": "Piano",
+      "elements": [
+        {"element": "item-picker", "id": "model", "type": "org.oscairn.piano.model", "label": "Model", "none": "Oscairn", "maxVersion": 1},
+        {"element": "knob", "parameter": {"id": 1}},
+        {"element": "knob", "parameter": {"id": 20}},
+        {"element": "knob", "parameter": {"id": 5}},
+        {"element": "knob", "parameter": {"id": 11}},
+        {"element": "knob", "parameter": {"id": 12}},
+        {"element": "knob", "parameter": {"id": 14}},
+        {"element": "knob", "parameter": {"id": 3}},
+        {"element": "stepper", "parameter": {"id": 2}}
+      ]
+    },
+    {
+      "id": "hammer",
+      "title": "Hammer",
+      "elements": [
+        {"element": "knob", "parameter": {"id": 4}},
+        {"element": "knob", "parameter": {"id": 5}, "label": "Hardness"},
+        {"element": "knob", "parameter": {"id": 6}},
+        {"element": "knob", "parameter": {"id": 7}, "label": "Knock"}
+      ]
+    },
+    {
+      "id": "strings",
+      "title": "Strings",
+      "elements": [
+        {"element": "knob", "parameter": {"id": 8}},
+        {"element": "knob", "parameter": {"id": 9}, "label": "Decay"},
+        {"element": "knob", "parameter": {"id": 11}, "label": "Resonance"},
+        {"element": "knob", "parameter": {"id": 10}}
+      ]
+    },
+    {
+      "id": "soundboard",
+      "title": "Soundboard",
+      "elements": [
+        {"element": "knob", "parameter": {"id": 12}, "label": "Level"},
+        {"element": "knob", "parameter": {"id": 13}, "label": "Decay"},
+        {"element": "knob", "parameter": {"id": 14}}
+      ]
+    },
+    {
+      "id": "pedals",
+      "title": "Pedals",
+      "elements": [
+        {"element": "knob", "parameter": {"id": 15}},
+        {"element": "knob", "parameter": {"id": 16}},
+        {"element": "knob", "parameter": {"id": 17}},
+        {"element": "knob", "parameter": {"id": 18}},
+        {"element": "knob", "parameter": {"id": 19}}
+      ]
+    },
+    {
+      "id": "tone",
+      "title": "Tone",
+      "elements": [
+        {"element": "knob", "parameter": {"id": 20}},
+        {"element": "knob", "parameter": {"id": 21}},
+        {"element": "knob", "parameter": {"id": 22}},
+        {"element": "knob", "parameter": {"id": 23}},
+        {"element": "knob", "parameter": {"id": 24}}
+      ]
+    }
+  ]
+}

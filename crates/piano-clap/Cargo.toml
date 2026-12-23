@@ -1,0 +1,19 @@
+[package]
+name = "oscairn-piano"
+description = "Oscairn Piano: the CLAP plugin around piano-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+oscairn-piano-core = { path = "../piano-core" }
+oscairn-plugin.workspace = true
+serde_json = "1"
+
+[lints]
+workspace = true
