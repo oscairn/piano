@@ -1,0 +1,30 @@
+# Oscairn Piano (oscairn/piano#1): the instrument (piano-core, no_std) and its CLAP plugin on the Oscairn plugin SDK
+# (piano-clap).
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+rust-version = "1.95"
+
+[workspace.dependencies]
+# The SDK, pinned to the commit of oscairn/oscairn's main that oscairn/effects uses.
+oscairn-plugin = { git = "https://github.com/oscairn/oscairn", rev = "f04b9455f49206656079f952cb52c6675ab9a90a" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+# the DSP loops walk several arrays by one index
+needless_range_loop = "allow"
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+# The tests render minutes of sound.
+[profile.dev]
+opt-level = 1

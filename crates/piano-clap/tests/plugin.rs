@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The plugin through its `clap_entry`, as a host has it.
+use oscairn_piano::{clap_entry, id, model, MODEL_PICKER, PARAMS};
+use oscairn_plugin::clap_sys::ext::params::{clap_plugin_params, CLAP_EXT_PARAMS};
+use oscairn_plugin::clap_sys::process::CLAP_PROCESS_SLEEP;
+use oscairn_plugin::sys;
+use oscairn_plugin::testing::{Harness, NoteEnd, Send};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::ffi::{c_char, CStr, CString};
+use std::path::{Path, PathBuf};
+
+const ID: &CStr = c"org.oscairn.piano";
+const FRAMES: usize = 128;
+
+struct Counting;
+thread_local!(static COUNT: Cell<usize> = const { Cell::new(0) });
+// SAFETY: the system's allocator, counted.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        COUNT.with(|c| c.set(c.get() + 1));
+        // SAFETY: the caller's.
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        COUNT.with(|c| c.set(c.get() + 1));
+        // SAFETY: the caller's.
+        unsafe { System.dealloc(p, l) }
+    }
+}
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+struct Rig {
+    h: Harness,
+    out: [Vec<f32>; 2],
+}
+
+impl Rig {
+    fn new() -> Rig {
+        Rig { h: Harness::new(&clap_entry, ID, 48_000.0, FRAMES as u32).unwrap(), out: [vec![0.0; FRAMES], vec![0.0; FRAMES]] }
+    }
+    /// One block; its loudest sample, whether it sleeps, and the notes it ended. Fails if the plugin allocated.
+    fn block(&mut self, events: &[Send]) -> (f32, bool, Vec<NoteEnd>) {
+        let before = COUNT.with(Cell::get);
+        let (status, ended) = self.h.process(&mut [], &mut self.out, events);
+        let after = COUNT.with(Cell::get);
+        assert_eq!(after, before, "the audio thread allocated or freed memory");
+        let ended = ended.to_vec();
+        assert!(self.out.iter().flatten().all(|x| x.is_finite()));
+        (self.out.iter().flatten().fold(0.0, |m, x| m.max(x.abs())), status == CLAP_PROCESS_SLEEP, ended)
+    }
+    fn blocks(&mut self, n: usize) -> (f32, bool, Vec<NoteEnd>) {
+        let mut all = (0.0f32, false, Vec::new());
+        for _ in 0..n {
+            let (peak, sleeps, ended) = self.block(&[]);
+            all = (all.0.max(peak), sleeps, [all.2, ended].concat());
+        }
+        all
+    }
+    fn value(&self, id: u32) -> f64 {
+        // SAFETY: the table CLAP gives for this extension; a live plugin.
+        unsafe {
+            let params = self.h.extension::<clap_plugin_params>(CLAP_EXT_PARAMS.to_bytes_with_nul()).unwrap();
+            let mut v = f64::NAN;
+            assert!(params.get_value.unwrap()(self.h.plugin(), id, &mut v));
+            v
+        }
+    }
+    fn choice(&self) -> &sys::oscairn_plugin_item_choice {
+        // SAFETY: the table oscairn-clap gives for this extension.
+        unsafe { self.h.extension(sys::OSCAIRN_EXT_ITEM_CHOICE) }.expect("no oscairn.item-choice")
+    }
+    /// set_item with these texts; the reason when it is refused.
+    fn choose(&self, picker: &str, type_: &str, item: Option<&sys::oscairn_item>) -> Result<(), String> {
+        let (picker, type_) = (CString::new(picker).unwrap(), CString::new(type_).unwrap());
+        let mut message = [0 as c_char; 256];
+        let item = item.map_or(std::ptr::null(), std::ptr::from_ref);
+        // SAFETY: a live plugin, and strings and buffers that outlive the call.
+        let ok = unsafe { self.choice().set_item.unwrap()(self.h.plugin(), picker.as_ptr(), type_.as_ptr(), item, message.as_mut_ptr(), 256) };
+        // SAFETY: the message is NUL-terminated within the buffer.
+        ok.then_some(()).ok_or_else(|| unsafe { CStr::from_ptr(message.as_ptr()) }.to_str().unwrap().to_owned())
+    }
+    fn chosen(&self) -> Option<(String, String)> {
+        let (mut id, mut sha) = ([0 as c_char; 65], [0 as c_char; 65]);
+        // SAFETY: as choose.
+        unsafe {
+            let ok = self.choice().get_item.unwrap()(self.h.plugin(), c"model".as_ptr(), id.as_mut_ptr(), sha.as_mut_ptr());
+            let text = |s: &[c_char]| CStr::from_ptr(s.as_ptr()).to_str().unwrap().to_owned();
+            ok.then(|| (text(&id), text(&sha)))
+        }
+    }
+    fn assets(&self) -> Vec<(String, String, bool)> {
+        // SAFETY: the table oscairn-clap gives for this extension; a live plugin.
+        unsafe {
+            let a = self.h.extension::<sys::oscairn_plugin_asset_dependencies>(sys::OSCAIRN_EXT_ASSET_DEPENDENCIES).unwrap();
+            let p = self.h.plugin();
+            (0..a.count.unwrap()(p))
+                .map(|i| {
+                    let mut r = sys::oscairn_asset_ref { library: [0; 64], path: [0; 1024], sha256: [0; 65] };
+                    assert!(a.get.unwrap()(p, i, &mut r));
+                    let text = |s: &[c_char]| CStr::from_ptr(s.as_ptr()).to_str().unwrap().to_owned();
+                    (text(&r.path), text(&r.sha256), a.optional.unwrap()(p, i))
+                })
+                .collect()
+        }
+    }
+}
+
+fn on(id: i32, key: i16, velocity: f64) -> Send {
+    Send::NoteOn { time: 0, id, key, velocity }
+}
+fn off(id: i32, key: i16) -> Send {
+    Send::NoteOff { time: 0, id, key }
+}
+
+/// A folder of its own, gone at the end.
+struct Folder(PathBuf);
+impl Folder {
+    fn new(name: &str) -> Folder {
+        let path = std::env::temp_dir().join(format!("oscairn-piano-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Folder(path)
+    }
+    /// A model with no soundboard and this id.
+    fn model(&self, id: &str) -> sys::oscairn_item {
+        let path = self.0.join(format!("{id}.json"));
+        let text = format!(
+            r#"{{"format": "{}", "version": 1, "info": {{"id": "{id}", "name": "Test"}}, "source": "modeled",
+                "hammer": {{"knock": -60}}, "strings": {{"partials": 1}}, "soundboard": {{"modes": []}}}}"#,
+            model::FORMAT
+        );
+        std::fs::write(&path, text).unwrap();
+        item(id, &"a".repeat(64), &path)
+    }
+}
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn item(id: &str, sha256: &str, path: &Path) -> sys::oscairn_item {
+    fn put(s: &str, to: &mut [c_char]) {
+        assert!(s.len() < to.len());
+        for (to, b) in to.iter_mut().zip(s.bytes()) {
+            *to = b as c_char;
+        }
+    }
+    let mut i = sys::oscairn_item { version: 1, ..Default::default() };
+    put(model::FORMAT, &mut i.type_);
+    put(id, &mut i.id);
+    put(sha256, &mut i.sha256);
+    put(path.to_str().unwrap(), &mut i.path);
+    i
+}
+
+#[test]
+fn a_note_sounds_ends_and_sleeps() {
+    let mut r = Rig::new();
+    assert!(r.block(&[]).1, "awake with nothing to play");
+    assert!(r.block(&[Send::NoteOn { time: 100, id: 7, key: 60, velocity: 0.8 }]).0 > 0.0, "a note's first samples come late");
+    assert!(r.out[0][..100].iter().all(|x| *x == 0.0), "a note sounds before it is played");
+    assert!(r.blocks(50).0 > 0.01);
+    let (_, sleeps, ended) = r.block(&[off(7, 60)]);
+    assert!(!sleeps && ended.is_empty());
+    let (_, sleeps, ended) = r.blocks(2000);
+    assert!(sleeps);
+    assert_eq!(ended.iter().map(|n| (n.id, n.key)).collect::<Vec<_>>(), [(7, 60)]);
+}
+
+#[test]
+fn midi_pedals_reach_the_dampers() {
+    let level = |events: &[Send]| {
+        let mut r = Rig::new();
+        r.block(events);
+        r.block(&[on(1, 60, 0.8)]);
+        r.blocks(20);
+        r.block(&[off(1, 60)]);
+        r.blocks(300);
+        r.blocks(20).0
+    };
+    let cc = |number, value| Send::Midi { time: 0, data: [0xb0, number, value] };
+    let up = level(&[]);
+    assert!(level(&[cc(64, 127)]) > 30.0 * up);
+    assert!(level(&[cc(64, 127), cc(121, 0)]) < 3.0 * up + 1.0e-4);
+    let mut r = Rig::new();
+    r.block(&[on(1, 60, 0.8)]);
+    r.block(&[cc(66, 127), off(1, 60)]);
+    assert!(r.blocks(400).2.is_empty());
+    r.block(&[cc(66, 0)]);
+    assert_eq!(r.blocks(400).2.len(), 1);
+}
+
+#[test]
+fn a_key_struck_again_ends_the_note_before() {
+    let mut r = Rig::new();
+    r.block(&[on(1, 60, 0.8)]);
+    let ended = r.block(&[on(2, 60, 0.8)]).2;
+    assert_eq!(ended.iter().map(|n| n.id).collect::<Vec<_>>(), [1]);
+    // The first note's key-up is no longer anyone's; the second's is.
+    r.block(&[off(1, 60)]);
+    assert!(r.blocks(400).2.is_empty());
+    r.block(&[off(2, 60)]);
+    assert_eq!(r.blocks(800).2.len(), 1);
+}
+
+#[test]
+fn a_choke_is_quick_and_notes_off_the_piano_end_at_once() {
+    let mut r = Rig::new();
+    let ended = r.block(&[on(1, 60, 0.8), on(2, 10, 0.8), on(3, 120, 0.8)]).2;
+    assert_eq!(ended.iter().map(|n| n.id).collect::<Vec<_>>(), [2, 3]);
+    r.blocks(10);
+    r.block(&[Send::Choke { time: 0, id: 1, key: 60 }]);
+    // 3 ms are over in the second block.
+    assert_eq!(r.block(&[]).2.len(), 1);
+}
+
+#[test]
+fn the_volume_expression_reaches_silence() {
+    let mut r = Rig::new();
+    r.block(&[on(1, 60, 0.8), Send::Param { time: 0, id: id::BOARD, value: -60.0 }, Send::Param { time: 0, id: id::RESONANCE, value: -60.0 }]);
+    r.blocks(40);
+    r.block(&[Send::Volume { time: 0, id: 1, key: 60, value: 0.0 }]);
+    r.blocks(20);
+    assert!(r.blocks(10).0 < 1.0e-4);
+}
+
+#[test]
+fn every_parameter_changes_the_sound() {
+    let play = |set: Option<(u32, f64)>| {
+        let mut r = Rig::new();
+        let mut sound = Vec::new();
+        let param: Vec<Send> = set.iter().map(|&(id, value)| Send::Param { time: 0, id, value }).collect();
+        r.block(&param);
+        // The soft pedal and a half pedal, then more notes than the lowest limit, let go.
+        let cc = |number, value| Send::Midi { time: 0, data: [0xb0, number, value] };
+        r.block(&[cc(67, 127), cc(64, 70)]);
+        for i in 0..10i16 {
+            r.block(&[on(i.into(), 40 + 3 * i, 0.5)]);
+            sound.extend(r.out.concat());
+        }
+        for _ in 0..40 {
+            r.block(&[]);
+            sound.extend(r.out.concat());
+        }
+        r.block(&[cc(64, 0)]);
+        sound.extend(r.out.concat());
+        for i in 0..10i16 {
+            r.block(&[off(i.into(), 40 + 3 * i)]);
+            sound.extend(r.out.concat());
+        }
+        sound
+    };
+    let plain = play(None);
+    for p in PARAMS {
+        // Mid Frequency says nothing while Mid is 0 dB.
+        if p.id == id::MID_HZ {
+            continue;
+        }
+        let value = if p.default == p.min { p.max } else { p.min };
+        assert!(play(Some((p.id, value))) != plain, "{} does nothing", p.name);
+    }
+}
+
+#[test]
+fn a_state_round_trip_keeps_every_parameter_and_the_sound() {
+    let mut a = Rig::new();
+    for (i, p) in PARAMS.iter().enumerate() {
+        let part = 0.2 + 0.6 * (i as f64 / PARAMS.len() as f64);
+        a.block(&[Send::Param { time: 0, id: p.id, value: p.clamp(p.min + part * (p.max - p.min)) }]);
+    }
+    let state = a.h.save().unwrap();
+    let mut b = Rig::new();
+    assert!(b.h.load(&state));
+    for p in PARAMS {
+        assert_eq!(a.value(p.id), b.value(p.id), "{}", p.name);
+    }
+    assert_eq!(b.h.save().unwrap(), state);
+    for r in [&mut a, &mut b] {
+        r.block(&[on(1, 48, 0.7)]);
+    }
+    assert!(a.block(&[]).0 > 0.0);
+    b.block(&[]);
+    assert!(a.out == b.out);
+    // Not a state: refused, and nothing moves.
+    assert!(!b.h.load(&state[..state.len() / 2]) && !b.h.load(b"piano"));
+    assert_eq!(b.value(id::LEVEL), a.value(id::LEVEL));
+}
+
+#[test]
+fn an_item_is_chosen_played_saved_and_let_go() {
+    let folder = Folder::new("choice");
+    let mut r = Rig::new();
+    let plain = r.h.save().unwrap();
+    assert_eq!(r.chosen(), None);
+    r.block(&[on(1, 60, 0.8)]);
+    r.blocks(20);
+
+    let small = folder.model("com.example.small");
+    r.choose(MODEL_PICKER, model::FORMAT, Some(&small)).unwrap();
+    assert_eq!(r.chosen(), Some(("com.example.small".into(), "a".repeat(64))));
+    assert_eq!(r.assets(), [(format!("{}:com.example.small", model::FORMAT), "a".repeat(64), true)]);
+    // Taken while a note sounds, on the audio thread, with nothing allocated (block checks).
+    assert!(r.blocks(10).0 > 0.0);
+    r.h.main_thread();
+    let with = r.h.save().unwrap();
+    assert_ne!(with, plain);
+
+    // It sounds like another piano, and as in a fresh instance that chose it before playing.
+    let sound = |r: &mut Rig| {
+        r.block(&[on(9, 40, 0.8)]);
+        r.block(&[]);
+        r.out.clone()
+    };
+    let mut fresh = Rig::new();
+    fresh.choose(MODEL_PICKER, model::FORMAT, Some(&small)).unwrap();
+    assert!(sound(&mut fresh) != sound(&mut Rig::new()));
+
+    r.choose(MODEL_PICKER, model::FORMAT, None).unwrap();
+    assert_eq!((r.chosen(), r.assets().len()), (None, 0));
+    assert_eq!(r.h.save().unwrap(), plain);
+    // Many choices with no block between: only the last is played, none is lost (or leaked, under a leak checker).
+    for _ in 0..5 {
+        r.choose(MODEL_PICKER, model::FORMAT, Some(&small)).unwrap();
+        r.choose(MODEL_PICKER, model::FORMAT, None).unwrap();
+    }
+    r.blocks(5);
+}
+
+#[test]
+fn a_choice_that_cannot_be_played_is_refused_and_changes_nothing() {
+    let folder = Folder::new("refused");
+    let r = Rig::new();
+    let good = folder.model("com.example.good");
+    r.choose(MODEL_PICKER, model::FORMAT, Some(&good)).unwrap();
+    let hybrid = folder.0.join("hybrid.json");
+    std::fs::write(&hybrid, format!(r#"{{"format": "{}", "version": 1, "info": {{"id": "h", "name": "H"}}, "source": "hybrid"}}"#, model::FORMAT)).unwrap();
+    let path = folder.0.join("com.example.good.json");
+    for (picker, type_, item, reason) in [
+        ("other", model::FORMAT, good, "one picker"),
+        (MODEL_PICKER, "org.example.type", good, "one picker"),
+        (MODEL_PICKER, model::FORMAT, item("com.example.good", "", &folder.0.join("none.json")), "cannot be read"),
+        (MODEL_PICKER, model::FORMAT, item("com.example.other", "", &path), "not com.example.other"),
+        (MODEL_PICKER, model::FORMAT, item("h", "", &hybrid), "newer Oscairn Piano"),
+        (MODEL_PICKER, model::FORMAT, item("h", "", Path::new("")), "no id or path"),
+    ] {
+        let said = r.choose(picker, type_, Some(&item)).unwrap_err();
+        assert!(said.contains(reason), "{said:?} does not say {reason:?}");
+        assert_eq!(r.chosen().unwrap().0, "com.example.good");
+    }
+}
+
+#[test]
+fn a_missing_model_plays_oscairn_and_the_state_keeps_naming_it() {
+    let folder = Folder::new("missing");
+    let mut a = Rig::new();
+    a.choose(MODEL_PICKER, model::FORMAT, Some(&folder.model("com.example.gone"))).unwrap();
+    a.block(&[Send::Param { time: 0, id: id::TONE, value: 40.0 }]);
+    let state = a.h.save().unwrap();
+    // The test host lists no installed items.
+    let mut b = Rig::new();
+    assert!(b.h.load(&state));
+    assert_eq!((b.chosen(), b.value(id::TONE)), (None, 40.0));
+    assert_eq!(b.assets()[0].0, format!("{}:com.example.gone", model::FORMAT));
+    assert_eq!(b.h.save().unwrap(), state);
+    assert!(b.block(&[on(1, 60, 0.8)]).0 > 0.0);
+}
+
+#[test]
+fn it_offers_what_a_host_asks_an_instrument_for() {
+    let r = Rig::new();
+    for name in [c"clap.params", c"clap.state", c"clap.audio-ports", c"clap.note-ports"] {
+        // SAFETY: only whether there is a table.
+        assert!(unsafe { r.h.extension::<u8>(name.to_bytes_with_nul()) }.is_some(), "{name:?}");
+    }
+    for name in [sys::OSCAIRN_EXT_ITEM_CHOICE.as_slice(), sys::OSCAIRN_EXT_ASSET_DEPENDENCIES, sys::OSCAIRN_EXT_VOICE_BUDGET, sys::OSCAIRN_EXT_MEMORY] {
+        // SAFETY: as above.
+        assert!(unsafe { r.h.extension::<u8>(name) }.is_some());
+    }
+}

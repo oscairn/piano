@@ -1,0 +1,16 @@
+{
+  "format": "oscairn.type",
+  "version": 1,
+  "id": "org.oscairn.piano.model",
+  "name": "Piano Model",
+  "plural": "Piano Models",
+  "recognize": {
+    "folder": ".opiano-model",
+    "document": "model.json",
+    "format": "org.oscairn.piano.model"
+  },
+  "storage": "managed",
+  "folder": "Items/org.oscairn.piano.model",
+  "identity": "id",
+  "fields": []
+}
