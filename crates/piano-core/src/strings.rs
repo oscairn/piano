@@ -382,16 +382,16 @@ impl Source for Modeled {
         Modeled { voices: alloc::vec![REST_VOICE; KEYS].into_boxed_slice() }
     }
 
-    fn strike(&mut self, key: usize, tables: &StringTables, strike: &Strike) {
+    fn strike(&mut self, _slot: usize, key: usize, tables: &StringTables, strike: &Strike) {
         self.voices[key].strike(&tables.keys[key], tables, strike);
     }
 
-    fn render(&mut self, key: usize, _tables: &StringTables, damping: f32, out: &mut [f32], knock: &mut [f32]) -> bool {
+    fn render(&mut self, _slot: usize, key: usize, _tables: &StringTables, damping: f32, out: &mut [f32], knock: &mut [f32]) -> bool {
         self.render_key(key, damping, out, knock)
     }
 
-    fn scale(&mut self, key: usize, gain: f32) {
-        let voice = &mut self.voices[key];
+    fn scale(&mut self, slot: usize, gain: f32) {
+        let Some(voice) = self.voices.get_mut(slot) else { return };
         for s in &mut voice.state {
             for x in s.v.iter_mut().chain(&mut s.w) {
                 *x *= gain;
@@ -445,13 +445,13 @@ mod tests {
         for key in 0..KEYS {
             for (speed, hardness) in [(0.2, 1.0), (1.5, 1.0), (6.0, 1.0), (6.0, 16.0)] {
                 let mut source = Modeled::new();
-                source.strike(key, &tables, &blow(speed, hardness, 1.0));
+                source.strike(key, key, &tables, &blow(speed, hardness, 1.0));
                 let had = 0.5 * f64::from(tables.keys[key].mass) * f64::from(speed) * f64::from(speed);
                 let mut most = 0.0f64;
                 let mut pushed = 0.0;
                 while source.voices[key].felt.active {
                     let (mut out, mut knock) = ([0.0; 16], [0.0; 16]);
-                    source.render(key, &tables, 1.0, &mut out, &mut knock);
+                    source.render(key, key, &tables, 1.0, &mut out, &mut knock);
                     assert!(knock.iter().all(|f| *f >= 0.0 && f.is_finite()), "key {key}");
                     pushed += knock.iter().sum::<f32>();
                     most = most.max(string_energy(&source.voices[key], &tables.keys[key]));
@@ -469,9 +469,9 @@ mod tests {
         let key = 24;
         let mut source = Modeled::new();
         // Strike at an eighth of the length: partials 8, 16, ... rest there.
-        source.strike(key, &tables, &blow(2.0, 1.0, 0.125 / tables.keys[key].strike_point));
+        source.strike(key, key, &tables, &blow(2.0, 1.0, 0.125 / tables.keys[key].strike_point));
         while source.voices[key].felt.active {
-            source.render(key, &tables, 1.0, &mut [0.0; 64], &mut [0.0; 64]);
+            source.render(key, key, &tables, 1.0, &mut [0.0; 64], &mut [0.0; 64]);
         }
         let size = |n: usize| {
             let (g, i) = place(n - 1, false);

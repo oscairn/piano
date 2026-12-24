@@ -6,7 +6,7 @@ use crate::math::{exp, exp2f, gain, powf};
 use crate::model::Model;
 use crate::source::{Source, Strike};
 use crate::strings::{Modeled, StringTables};
-use crate::{FIRST_KEY, KEYS};
+use crate::{FIRST_KEY, KEYS, MAX_POLYPHONY};
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -26,8 +26,6 @@ pub enum SourceKind {
 const MAX_STEP: f32 = 32.0;
 /// Envelope threshold (-110 dB) below which a sampled voice is considered silent.
 const SILENT: f32 = 3.0e-6;
-/// Seconds to crossfade out a previous slot when a key is re-struck.
-const RESTRIKE_FADE: f32 = 0.004;
 
 /// One key/velocity region from an `.owf` waveform.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -166,13 +164,6 @@ const EMPTY_SLOT: Slot = Slot {
     lp_alpha: 1.0,
 };
 
-#[derive(Clone, Copy)]
-struct KeySlots {
-    slots: [Slot; 2],
-}
-
-const EMPTY_KEY: KeySlots = KeySlots { slots: [EMPTY_SLOT; 2] };
-
 /// 4-point Catmull-Rom cubic Hermite interpolation.
 #[inline]
 fn cubic(y: [f32; 4], t: f32) -> f32 {
@@ -184,11 +175,11 @@ fn cubic(y: [f32; 4], t: f32) -> f32 {
 
 /// Multi-velocity sample playback source for `"sampled"` and `"hybrid"` piano models.
 pub struct Sampled {
-    keys: Box<[KeySlots]>,
+    slots: Box<[Slot]>,
 }
 
 impl Sampled {
-    pub const HEAP: usize = KEYS * size_of::<KeySlots>();
+    pub const HEAP: usize = MAX_POLYPHONY * size_of::<Slot>();
 
     fn render_slot(slot: &mut Slot, bank: &SampleBank, damping: f32, out: &mut [f32]) -> bool {
         if !slot.active {
@@ -265,10 +256,14 @@ impl Source for Sampled {
     type Tables = SampleTables;
 
     fn new() -> Sampled {
-        Sampled { keys: vec![EMPTY_KEY; KEYS].into_boxed_slice() }
+        Sampled { slots: vec![EMPTY_SLOT; MAX_POLYPHONY].into_boxed_slice() }
     }
 
-    fn strike(&mut self, key: usize, tables: &SampleTables, strike: &Strike) {
+    fn polyphonic_keys(_tables: &SampleTables) -> bool {
+        true
+    }
+
+    fn strike(&mut self, slot: usize, key: usize, tables: &SampleTables, strike: &Strike) {
         let midi = FIRST_KEY + key as u8;
         let vel = ((strike.touch * 127.0) + 0.5) as i32;
         let vel = vel.clamp(1, 127) as u8;
@@ -276,25 +271,7 @@ impl Source for Sampled {
         let Some(region) = tables.bank.select(midi, vel, use_soft_layer) else { return };
         let Some(view) = tables.bank.samples.get(usize::from(region.sample)) else { return };
 
-        let ks = &mut self.keys[key];
-        let fade_step = 1.0 / (RESTRIKE_FADE * tables.rate).max(1.0);
-        // Any currently active slot fades out smoothly on re-strike.
-        for s in &mut ks.slots {
-            if s.active {
-                s.fading = true;
-                s.fade_step = fade_step;
-            }
-        }
-        // Pick an inactive slot, or the quieter fading slot.
-        let slot = if !ks.slots[0].active {
-            &mut ks.slots[0]
-        } else if !ks.slots[1].active {
-            &mut ks.slots[1]
-        } else if ks.slots[0].env * ks.slots[0].fade <= ks.slots[1].env * ks.slots[1].fade {
-            &mut ks.slots[0]
-        } else {
-            &mut ks.slots[1]
-        };
+        let slot = &mut self.slots[slot];
 
         let semitones = f32::from(midi) - f32::from(region.root) + f32::from(region.transpose) + region.tune_cents * 0.01;
         let pitch = exp2f(semitones / 12.0) * strike.tune;
@@ -353,27 +330,22 @@ impl Source for Sampled {
         };
     }
 
-    fn render(&mut self, key: usize, tables: &SampleTables, damping: f32, out: &mut [f32], _knock: &mut [f32]) -> bool {
-        let ks = &mut self.keys[key];
-        let a = Self::render_slot(&mut ks.slots[0], &tables.bank, damping, out);
-        let b = Self::render_slot(&mut ks.slots[1], &tables.bank, damping, out);
-        a || b
+    fn render(&mut self, slot: usize, _key: usize, tables: &SampleTables, damping: f32, out: &mut [f32], _knock: &mut [f32]) -> bool {
+        Self::render_slot(&mut self.slots[slot], &tables.bank, damping, out)
     }
 
-    fn scale(&mut self, key: usize, gain: f32) {
-        let ks = &mut self.keys[key];
-        for s in &mut ks.slots {
-            if gain == 0.0 {
-                s.active = false;
-                s.env = 0.0;
-            } else {
-                s.env *= gain;
-            }
+    fn scale(&mut self, slot: usize, gain: f32) {
+        let s = &mut self.slots[slot];
+        if gain == 0.0 {
+            s.active = false;
+            s.env = 0.0;
+        } else {
+            s.env *= gain;
         }
     }
 
     fn reset(&mut self) {
-        self.keys.fill(EMPTY_KEY);
+        self.slots.fill(EMPTY_SLOT);
     }
 
     fn on_model_change(&mut self) {
@@ -401,7 +373,7 @@ impl AnyTables {
 pub struct AnySource {
     modeled: Modeled,
     sampled: Sampled,
-    active: [SourceKind; KEYS],
+    active: [SourceKind; MAX_POLYPHONY],
 }
 
 impl AnySource {
@@ -412,35 +384,39 @@ impl Source for AnySource {
     type Tables = AnyTables;
 
     fn new() -> AnySource {
-        AnySource { modeled: Modeled::new(), sampled: Sampled::new(), active: [SourceKind::Modeled; KEYS] }
+        AnySource { modeled: Modeled::new(), sampled: Sampled::new(), active: [SourceKind::Modeled; MAX_POLYPHONY] }
     }
 
-    fn strike(&mut self, key: usize, tables: &AnyTables, strike: &Strike) {
+    fn polyphonic_keys(tables: &AnyTables) -> bool {
+        matches!(tables, AnyTables::Sampled(_))
+    }
+
+    fn strike(&mut self, slot: usize, key: usize, tables: &AnyTables, strike: &Strike) {
         match tables {
             AnyTables::Modeled(t) => {
-                self.sampled.scale(key, 0.0);
-                self.active[key] = SourceKind::Modeled;
-                self.modeled.strike(key, t, strike);
+                self.sampled.scale(slot, 0.0);
+                self.active[slot] = SourceKind::Modeled;
+                self.modeled.strike(slot, key, t, strike);
             }
             AnyTables::Sampled(t) => {
-                self.modeled.scale(key, 0.0);
-                self.active[key] = SourceKind::Sampled;
-                self.sampled.strike(key, t, strike);
+                self.modeled.scale(slot, 0.0);
+                self.active[slot] = SourceKind::Sampled;
+                self.sampled.strike(slot, key, t, strike);
             }
         }
     }
 
-    fn render(&mut self, key: usize, tables: &AnyTables, damping: f32, out: &mut [f32], knock: &mut [f32]) -> bool {
-        match (self.active[key], tables) {
+    fn render(&mut self, slot: usize, key: usize, tables: &AnyTables, damping: f32, out: &mut [f32], knock: &mut [f32]) -> bool {
+        match (self.active[slot], tables) {
             (SourceKind::Modeled, _) => self.modeled.render_key(key, damping, out, knock),
-            (SourceKind::Sampled | SourceKind::Hybrid, AnyTables::Sampled(t)) => self.sampled.render(key, t, damping, out, knock),
+            (SourceKind::Sampled | SourceKind::Hybrid, AnyTables::Sampled(t)) => self.sampled.render(slot, key, t, damping, out, knock),
             (SourceKind::Sampled | SourceKind::Hybrid, AnyTables::Modeled(_)) => false,
         }
     }
 
-    fn scale(&mut self, key: usize, gain: f32) {
-        self.modeled.scale(key, gain);
-        self.sampled.scale(key, gain);
+    fn scale(&mut self, slot: usize, gain: f32) {
+        self.modeled.scale(slot, gain);
+        self.sampled.scale(slot, gain);
     }
 
     fn reset(&mut self) {
