@@ -380,6 +380,19 @@ fn a_reset_piano_plays_as_a_new_one() {
 }
 
 #[test]
+fn a_silent_piano_plays_the_same_after_an_odd_or_an_even_number_of_frames() {
+    let play = |frames: usize| {
+        let mut e = Rig::with(Rig::strings_only());
+        e.sustain(1.0).strike(C3, 0.7);
+        e.e.render(&e.p, &mut vec![0.0; frames], &mut vec![0.0; frames], |_, _| {});
+        e.release(C3).sustain(0.0).stereo(12.0);
+        assert!(e.e.is_silent());
+        e.sustain(1.0).strike(C4, 0.7).stereo(0.3)
+    };
+    assert!(play(37) == play(38));
+}
+
+#[test]
 fn random_playing_stays_bounded() {
     let mut e = Rig::new();
     let mut seed = 12345u32;
