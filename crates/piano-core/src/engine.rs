@@ -14,7 +14,8 @@ use alloc::boxed::Box;
 use alloc::vec;
 use core::f64::consts::{LN_10, TAU};
 
-/// The open strings: eight modes a key, sixteen below the first key that has only eight.
+/// The open strings: eight modes a key, sixteen below the first key that has only eight. They run at half the rate: a
+/// string only ever sounds as the other strings move it, quietly, so it needs none of the highest partials.
 const LONG_KEYS: usize = 24;
 const OPEN_GROUPS: usize = KEYS + LONG_KEYS;
 const BOARD_GROUPS: usize = BOARD_MODES / LANES;
@@ -103,7 +104,7 @@ impl Default for Params {
     }
 }
 
-/// An open string's modes: their turn in tune, the angle it is made of, and the bridge's push.
+/// An open string's modes: their turn in tune over two samples, the angle it is made of, and the bridge's push.
 #[derive(Clone, Copy, Default)]
 struct Open {
     turn: Turn,
@@ -137,6 +138,15 @@ pub struct Prepared<S: Source> {
     board_scale: f32,
 }
 
+/// The sums of the pairs of samples that end at `first`, `first + 2`, ..., the first pairing with `carry` if it is at 0.
+#[inline]
+fn pairs(x: &[f32], carry: f32, first: usize, to: &mut [f32]) {
+    for (k, pair) in to.iter_mut().enumerate() {
+        let i = first + 2 * k;
+        *pair = x[i] + if i == 0 { carry } else { x[i - 1] };
+    }
+}
+
 /// The open-string groups of a key.
 #[inline]
 fn open_groups(key: usize) -> core::ops::Range<usize> {
@@ -149,6 +159,7 @@ fn open_groups(key: usize) -> core::ops::Range<usize> {
 
 fn prepare_with<S: Source>(model: &Model, rate: f64, notes: S::Tables, sympathetic: bool, board_scale: f32) -> Box<Prepared<S>> {
     let dt = 1.0 / rate;
+    let half = 2.0 * dt;
     let mut open = [Open::default(); OPEN_GROUPS];
     let mut stretch = [0.0; KEYS];
     let mut damping = [0.0; KEYS];
@@ -161,14 +172,14 @@ fn prepare_with<S: Source>(model: &Model, rate: f64, notes: S::Tables, sympathet
                 for i in 0..LANES {
                     let n = g * LANES + i + 1;
                     let hz = partial_hz(model, key, n);
-                    if n > model.strings.partials || hz > 0.42 * rate {
+                    if n > model.strings.partials || hz > 0.21 * rate {
                         continue;
                     }
-                    let radius = exp(-partial_loss(model, key, hz) * dt);
+                    let radius = exp(-partial_loss(model, key, hz) * half);
                     let o = &mut open[group];
-                    o.angle[i] = (TAU * hz * dt) as f32;
-                    o.turn.c[i] = (radius * cos(TAU * hz * dt)) as f32;
-                    o.turn.s[i] = (radius * sin(TAU * hz * dt)) as f32;
+                    o.angle[i] = (TAU * hz * half) as f32;
+                    o.turn.c[i] = (radius * cos(TAU * hz * half)) as f32;
+                    o.turn.s[i] = (radius * sin(TAU * hz * half)) as f32;
                     // The bridge moves with what is heard of it, so what the air does not take was never lost.
                     o.push[i] = (BRIDGE * dt * (0.3 + 0.7 * radiation(hz))) as f32;
                 }
@@ -280,6 +291,12 @@ pub struct Engine<S: Source = Modeled> {
     open_turn: [Turn; OPEN_GROUPS],
     /// A bit a group that sounds.
     open_live: u128,
+    /// A sample of the bridge and of each key's own sound is left from the last run, for the open strings' next step;
+    /// and their last step's sound, low keys and high, to go on from.
+    open_odd: bool,
+    bridge_carry: f32,
+    open_carry: [f32; KEYS],
+    open_last: [f32; 2],
     /// The fine tuning and stretch the open strings have.
     tuned: (f32, f32),
     board: [State; BOARD_GROUPS],
@@ -343,6 +360,10 @@ impl<S: Source> Engine<S> {
             open: [State::default(); OPEN_GROUPS],
             open_turn: [Turn::default(); OPEN_GROUPS],
             open_live: 0,
+            open_odd: false,
+            bridge_carry: 0.0,
+            open_carry: [0.0; KEYS],
+            open_last: [0.0; 2],
             tuned: (0.0, 0.0),
             board: [State::default(); BOARD_GROUPS],
             board_live: false,
@@ -371,6 +392,10 @@ impl<S: Source> Engine<S> {
         self.key_lift = [0.0; KEYS];
         self.open = [State::default(); OPEN_GROUPS];
         self.open_live = 0;
+        self.open_odd = false;
+        self.bridge_carry = 0.0;
+        self.open_carry = [0.0; KEYS];
+        self.open_last = [0.0; 2];
         self.board = [State::default(); BOARD_GROUPS];
         self.board_live = false;
         self.eq = Eq::new(self.model.rate);
@@ -411,6 +436,10 @@ impl<S: Source> Engine<S> {
             if !self.model.sympathetic {
                 self.open = [State::default(); OPEN_GROUPS];
                 self.open_live = 0;
+                self.open_odd = false;
+                self.bridge_carry = 0.0;
+                self.open_carry = [0.0; KEYS];
+                self.open_last = [0.0; 2];
             }
             if self.model.board_scale == 0.0 {
                 self.board = [State::default(); BOARD_GROUPS];
@@ -756,6 +785,7 @@ impl<S: Source> Engine<S> {
             self.enter = false;
             self.random = SEED;
             self.eq.clear();
+            self.open_last = [0.0; 2];
         }
     }
 
@@ -778,27 +808,39 @@ impl<S: Source> Engine<S> {
         }
         let n = bridge.len();
         let driven = bridge.iter().any(|x| *x != 0.0);
-        let mut sum: [[Sum; CHUNK]; 2] = [[[0.0; 4]; CHUNK]; 2];
-        let mut others = [0.0; CHUNK];
+        // A step at every second sample, driven by the pair it ends; the first may pair with the last run's last.
+        let first = usize::from(!self.open_odd);
+        let steps = (n + 1 - first) / 2;
+        self.open_odd = (n - first).is_multiple_of(2);
+        let mut sum: [[Sum; CHUNK / 2]; 2] = [[[0.0; 4]; CHUNK / 2]; 2];
+        let mut heard = [0.0; CHUNK / 2];
+        let heard = &mut heard[..steps];
+        pairs(bridge, core::mem::replace(&mut self.bridge_carry, bridge[n - 1]), first, heard);
+        let mut others = [0.0; CHUNK / 2];
         for key in 0..KEYS {
+            let own = &self.own[key][..n];
+            let carry = core::mem::replace(&mut self.open_carry[key], if key_active[key] { own[n - 1] } else { 0.0 });
             let drive = if self.key_lift[key] <= 0.0 || !driven {
                 None
             } else if key_active[key] {
-                for i in 0..n {
-                    others[i] = bridge[i] - self.own[key][i];
+                let others = &mut others[..steps];
+                pairs(own, carry, first, others);
+                for (x, all) in others.iter_mut().zip(heard.iter()) {
+                    *x = all - *x;
                 }
-                Some(&others[..n])
+                Some(&*others)
             } else {
-                Some(&bridge[..n])
+                Some(&*heard)
             };
+            let damping = damping[key] * damping[key];
             // Two sides are enough to place them.
-            let sum = &mut sum[usize::from(key >= 40)][..n];
+            let sum = &mut sum[usize::from(key >= 40)][..steps];
             for g in open_groups(key) {
                 let live = self.open_live & 1 << g != 0;
                 let (state, turn) = (&mut self.open[g], &self.open_turn[g]);
                 match drive {
-                    Some(drive) => state.answer(turn, damping[key], &self.model.open[g].push, drive, sum),
-                    None if live => state.ring(turn, damping[key], sum),
+                    Some(drive) => state.answer(turn, damping, &self.model.open[g].push, drive, sum),
+                    None if live => state.ring(turn, damping, sum),
                     None => continue,
                 }
                 if state.peak() < REST {
@@ -810,9 +852,18 @@ impl<S: Source> Engine<S> {
                 }
             }
         }
-        if self.open_live != 0 {
+        if self.open_live != 0 || self.open_last != [0.0; 2] {
+            // Back to the full rate, half a step late: each step's sound, and between two the mean.
+            let mut k = 0;
             for i in 0..n {
-                let (low, high) = (fold(&sum[0][i]) * level, fold(&sum[1][i]) * level);
+                let mut now = self.open_last;
+                if k < steps && i == first + 2 * k {
+                    let next = [fold(&sum[0][k]), fold(&sum[1][k])];
+                    now = [0.5 * (now[0] + next[0]), 0.5 * (now[1] + next[1])];
+                    self.open_last = next;
+                    k += 1;
+                }
+                let (low, high) = (now[0] * level, now[1] * level);
                 bridge[i] += low + high;
                 left[i] += 1.2 * low + 0.8 * high;
                 right[i] += 0.8 * low + 1.2 * high;
