@@ -410,3 +410,115 @@ fn it_plays_at_other_sample_rates() {
         }
     }
 }
+
+fn synthetic_bank() -> oscairn_piano_core::SampleBank {
+    use oscairn_piano_core::{SampleBank, SampleRegion};
+    use oscairn_sample_playback::SampleView;
+    let tone = |hz: f64, amp: f64, frames: usize| -> SampleView {
+        let pcm: Vec<i16> = (0..frames)
+            .map(|i| {
+                let t = i as f64 / RATE;
+                let env = (-t * 1.5).exp();
+                (amp * env * (std::f64::consts::TAU * hz * t).sin() * 30_000.0) as i16
+            })
+            .collect();
+        SampleView::whole(&pcm, 1, RATE as f32).unwrap()
+    };
+    // Soft layer (vel 1..=63): 440 Hz, quiet; loud layer (vel 64..=127): 440 Hz + 880 Hz, louder.
+    let soft = tone(440.0, 0.35, 48_000);
+    let loud_pcm: Vec<i16> = (0..48_000)
+        .map(|i| {
+            let t = i as f64 / RATE;
+            let env = (-t * 1.5).exp();
+            let s = 0.65 * (std::f64::consts::TAU * 440.0 * t).sin() + 0.30 * (std::f64::consts::TAU * 880.0 * t).sin();
+            (env * s * 30_000.0) as i16
+        })
+        .collect();
+    let loud = SampleView::whole(&loud_pcm, 1, RATE as f32).unwrap();
+    let region = |vel_lo, vel_hi, sample| SampleRegion {
+        key_lo: 21,
+        key_hi: 108,
+        vel_lo,
+        vel_hi,
+        root: 69,
+        transpose: 0,
+        tune_cents: 0.0,
+        gain: 1.0,
+        pan: 0.0,
+        start: 0,
+        end: 0,
+        loop_start: 0,
+        loop_end: 0,
+        looped: false,
+        sample,
+    };
+    SampleBank { samples: vec![soft, loud], regions: vec![region(1, 63, 0), region(64, 127, 1)], soft_regions: Vec::new() }
+}
+
+#[test]
+fn sampled_and_hybrid_models_play_multi_velocity_half_pedal_and_sympathetic_resonance() {
+    use oscairn_piano_core::{prepare_any, prepare_sampled, AnySource, SourceKind};
+    const A4: usize = 48; // MIDI 69 - 21
+    let model = Model::oscairn();
+    let bank = synthetic_bank();
+    let p = Params::default();
+
+    // 1. Multi-velocity playback & half-pedaling on sampled engine.
+    let mut sampled = Engine::new(prepare_sampled(&model, bank.clone(), false, RATE));
+    sampled.strike(A4, 0.3, &p);
+    let (mut l_soft, mut r_soft) = (vec![0.0; 4800], vec![0.0; 4800]);
+    sampled.render(&p, &mut l_soft, &mut r_soft, |_, _| {});
+    sampled.reset();
+    sampled.strike(A4, 0.95, &p);
+    let (mut l_loud, mut r_loud) = (vec![0.0; 4800], vec![0.0; 4800]);
+    sampled.render(&p, &mut l_loud, &mut r_loud, |_, _| {});
+    assert!(rms(&l_soft) > 0.01 && rms(&l_loud) > rms(&l_soft) * 1.5, "loud={} soft={}", rms(&l_loud), rms(&l_soft));
+
+    // Half-pedaling: pedal up damps faster than half-pedal, which damps faster than pedal down.
+    let tail_at = |pedal: f32| {
+        let mut e = Engine::new(prepare_sampled(&model, bank.clone(), false, RATE));
+        e.set_sustain(pedal, &p);
+        e.strike(A4, 0.8, &p);
+        let (mut l, mut r) = (vec![0.0; 2400], vec![0.0; 2400]);
+        e.render(&p, &mut l, &mut r, |_, _| {});
+        e.release(A4, &p);
+        let (mut l, mut r) = (vec![0.0; 14_400], vec![0.0; 14_400]);
+        e.render(&p, &mut l, &mut r, |_, _| {});
+        rms(&l[9600..])
+    };
+    let (up, half, down) = (tail_at(0.0), tail_at(0.55), tail_at(1.0));
+    assert!(down > half * 1.2 && half > up * 1.2, "up={up} half={half} down={down}");
+
+    // 2. Hybrid has sympathetic resonance on held open strings; sampled does not.
+    let sympathetic_ring = |hybrid: bool| {
+        let mut p_quiet = p;
+        p_quiet.pedal_noise_db = -60.0;
+        let mut e = Engine::new(prepare_sampled(&model, bank.clone(), hybrid, RATE));
+        // Press sustain pedal, strike A3 (octave below A4), choke A3 after 100 ms so only open strings ring.
+        e.set_sustain(1.0, &p_quiet);
+        e.strike(A4 - 12, 0.9, &p_quiet);
+        let (mut l, mut r) = (vec![0.0; 4800], vec![0.0; 4800]);
+        e.render(&p_quiet, &mut l, &mut r, |_, _| {});
+        e.choke(A4 - 12);
+        let (mut l, mut r) = (vec![0.0; 9600], vec![0.0; 9600]);
+        e.render(&p_quiet, &mut l, &mut r, |_, _| {});
+        rms(&l[4800..])
+    };
+    let hybrid_ring = sympathetic_ring(true);
+    let sampled_ring = sympathetic_ring(false);
+    assert!(hybrid_ring > 1.0e-3 && sampled_ring < 1.0e-5, "hybrid_ring={hybrid_ring} sampled_ring={sampled_ring}");
+
+    // 3. Runtime switching across Modeled -> Hybrid -> Sampled -> Modeled in Engine<AnySource>.
+    let mut any = Engine::<AnySource>::new(prepare_any(&model, SourceKind::Modeled, None, RATE));
+    any.strike(C4, 0.8, &p);
+    let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+    any.render(&p, &mut l, &mut r, |_, _| {});
+    for (kind, b) in [(SourceKind::Hybrid, Some(bank.clone())), (SourceKind::Sampled, Some(bank)), (SourceKind::Modeled, None)] {
+        any.set_model(prepare_any(&model, kind, b, RATE));
+        any.render(&p, &mut l, &mut r, |_, _| {});
+        assert!(any.retired().is_some());
+        any.strike(A4, 0.8, &p);
+        any.render(&p, &mut l, &mut r, |_, _| {});
+        assert!(l.iter().chain(&r).all(|x| x.is_finite()) && peak(&l) > 0.01, "kind={kind:?}");
+    }
+}

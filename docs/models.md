@@ -68,7 +68,10 @@ in rising key order, held flat past the ends; between points values of `level`, 
 
 | Field | Range | What it is |
 | --- | --- | --- |
-| `source` | `"modeled"` | Where notes come from. `"hybrid"` and `"sampled"` are reserved for pianos with recordings, which this version refuses |
+| `source` | `"modeled"`, `"hybrid"`, `"sampled"` | Where notes come from. `"hybrid"` layers `.owf`/`.osp` recordings with sympathetic open-string resonance and soundboard coloration; `"sampled"` plays recordings with damper and pedal mechanics only |
+| `notes.waveform` | 64-hex id or relative `.owf` path | Required for `"hybrid"` and `"sampled"`, refused for `"modeled"`. Maps keys and velocities to `.osp` samples |
+| `notes.pedal` | `"up"` (default) or `"down"` | Whether the recordings were made with the dampers on or off |
+| `notes.soft` | 64-hex id or relative `.owf` path | Optional una corda waveform played when the soft pedal is down |
 | `level` | curve, -24 to 24 dB | Evens out the keyboard |
 | `tuning.stretch` | curve, -100 to 100 cents | Away from equal temperament |
 | `hammer.mass` | curve, 0.0001 to 0.1 kg | The share of the hammer that meets one string |

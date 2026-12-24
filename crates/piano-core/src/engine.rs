@@ -6,6 +6,7 @@ use crate::eq::{Eq, Settings};
 use crate::math::{cos, exp, exp2f, gain, powf, sin};
 use crate::model::{Damper, Model, BOARD_MODES};
 use crate::modes::{fold, retune, Lane, State, Sum, Turn, LANES};
+use crate::sampled::{AnySource, AnyTables, SampleBank, SampleTables, Sampled, SourceKind};
 use crate::source::{Source, Strike};
 use crate::strings::{partial_hz, partial_loss, radiation, Modeled, StringTables};
 use crate::{CHUNK, FIRST_KEY, KEYS};
@@ -21,6 +22,8 @@ const BOARD_GROUPS: usize = BOARD_MODES / LANES;
 const BRIDGE: f64 = 0.55;
 /// The soundboard's resonances against the sound that leaves it directly.
 const BOARD: f32 = 0.5;
+/// Lighter soundboard coloration for hybrid models whose recordings already carry a body.
+const HYBRID_BOARD: f32 = 0.2;
 /// A newton of the hammer's blow at the soundboard.
 const KNOCK: f32 = 1.0 / 900.0;
 /// Below this (-120 dB) open strings and soundboard are at rest.
@@ -128,6 +131,10 @@ pub struct Prepared<S: Source> {
     damper: Damper,
     knock: f32,
     rate: f32,
+    /// Whether sympathetic open-string resonance runs (`true` for modeled and hybrid, `false` for sampled).
+    sympathetic: bool,
+    /// Soundboard resonance scale (`BOARD` for modeled, `HYBRID_BOARD` for hybrid, `0.0` for sampled).
+    board_scale: f32,
 }
 
 /// The open-string groups of a key.
@@ -140,7 +147,7 @@ fn open_groups(key: usize) -> core::ops::Range<usize> {
     }
 }
 
-pub fn prepare(model: &Model, rate: f64) -> Box<Prepared<Modeled>> {
+fn prepare_with<S: Source>(model: &Model, rate: f64, notes: S::Tables, sympathetic: bool, board_scale: f32) -> Box<Prepared<S>> {
     let dt = 1.0 / rate;
     let mut open = [Open::default(); OPEN_GROUPS];
     let mut stretch = [0.0; KEYS];
@@ -149,38 +156,42 @@ pub fn prepare(model: &Model, rate: f64) -> Box<Prepared<Modeled>> {
         let midi = f32::from(FIRST_KEY) + key as f32;
         stretch[key] = model.stretch.linear(midi) as f32;
         damping[key] = (3.0 * LN_10 * dt / model.damper.time.ratio(midi)) as f32;
-        for (g, group) in open_groups(key).enumerate() {
-            for i in 0..LANES {
-                let n = g * LANES + i + 1;
-                let hz = partial_hz(model, key, n);
-                if n > model.strings.partials || hz > 0.42 * rate {
-                    continue;
+        if sympathetic {
+            for (g, group) in open_groups(key).enumerate() {
+                for i in 0..LANES {
+                    let n = g * LANES + i + 1;
+                    let hz = partial_hz(model, key, n);
+                    if n > model.strings.partials || hz > 0.42 * rate {
+                        continue;
+                    }
+                    let radius = exp(-partial_loss(model, key, hz) * dt);
+                    let o = &mut open[group];
+                    o.angle[i] = (TAU * hz * dt) as f32;
+                    o.turn.c[i] = (radius * cos(TAU * hz * dt)) as f32;
+                    o.turn.s[i] = (radius * sin(TAU * hz * dt)) as f32;
+                    // The bridge moves with what is heard of it, so what the air does not take was never lost.
+                    o.push[i] = (BRIDGE * dt * (0.3 + 0.7 * radiation(hz))) as f32;
                 }
-                let radius = exp(-partial_loss(model, key, hz) * dt);
-                let o = &mut open[group];
-                o.angle[i] = (TAU * hz * dt) as f32;
-                o.turn.c[i] = (radius * cos(TAU * hz * dt)) as f32;
-                o.turn.s[i] = (radius * sin(TAU * hz * dt)) as f32;
-                // The bridge moves with what is heard of it, so what the air does not take was never lost.
-                o.push[i] = (BRIDGE * dt * (0.3 + 0.7 * radiation(hz))) as f32;
             }
         }
     }
     let mut board = [BoardGroup::default(); BOARD_GROUPS];
-    for (n, m) in model.board.modes[..model.board.len].iter().enumerate() {
-        let angle = TAU * f64::from(m.hz) * dt;
-        if f64::from(m.hz) > 0.42 * rate {
-            continue;
+    if board_scale > 0.0 {
+        for (n, m) in model.board.modes[..model.board.len].iter().enumerate() {
+            let angle = TAU * f64::from(m.hz) * dt;
+            if f64::from(m.hz) > 0.42 * rate {
+                continue;
+            }
+            let (b, i) = (&mut board[n / LANES], n % LANES);
+            b.turn.c[i] = cos(angle) as f32;
+            b.turn.s[i] = sin(angle) as f32;
+            b.loss[i] = (3.0 * LN_10 * dt / f64::from(m.decay)) as f32;
+            b.left[i] = m.left;
+            b.right[i] = m.right;
         }
-        let (b, i) = (&mut board[n / LANES], n % LANES);
-        b.turn.c[i] = cos(angle) as f32;
-        b.turn.s[i] = sin(angle) as f32;
-        b.loss[i] = (3.0 * LN_10 * dt / f64::from(m.decay)) as f32;
-        b.left[i] = m.left;
-        b.right[i] = m.right;
     }
     Box::new(Prepared {
-        notes: StringTables::new(model, rate),
+        notes,
         open,
         board,
         stretch,
@@ -188,7 +199,30 @@ pub fn prepare(model: &Model, rate: f64) -> Box<Prepared<Modeled>> {
         damper: model.damper,
         knock: gain(model.hammer.knock) * KNOCK,
         rate: rate as f32,
+        sympathetic,
+        board_scale,
     })
+}
+
+pub fn prepare(model: &Model, rate: f64) -> Box<Prepared<Modeled>> {
+    prepare_with(model, rate, StringTables::new(model, rate), true, BOARD)
+}
+
+/// Prepares a `"sampled"` or `"hybrid"` model for [`Engine<Sampled>`].
+pub fn prepare_sampled(model: &Model, bank: SampleBank, hybrid: bool, rate: f64) -> Box<Prepared<Sampled>> {
+    let board_scale = if hybrid { HYBRID_BOARD } else { 0.0 };
+    prepare_with(model, rate, SampleTables::new(model, bank, rate), hybrid, board_scale)
+}
+
+/// Prepares any model (`"modeled"`, `"hybrid"`, or `"sampled"`) for [`Engine<AnySource>`].
+pub fn prepare_any(model: &Model, kind: SourceKind, bank: Option<SampleBank>, rate: f64) -> Box<Prepared<AnySource>> {
+    match kind {
+        SourceKind::Modeled => prepare_with(model, rate, AnyTables::Modeled(StringTables::new(model, rate)), true, BOARD),
+        SourceKind::Hybrid => {
+            prepare_with(model, rate, AnyTables::Sampled(Box::new(SampleTables::new(model, bank.unwrap_or_default(), rate))), true, HYBRID_BOARD)
+        }
+        SourceKind::Sampled => prepare_with(model, rate, AnyTables::Sampled(Box::new(SampleTables::new(model, bank.unwrap_or_default(), rate))), false, 0.0),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -272,9 +306,24 @@ impl Prepared<Modeled> {
     pub const BYTES: usize = size_of::<Self>() + StringTables::HEAP;
 }
 
+impl Prepared<AnySource> {
+    /// Fixed memory [`prepare_any`] allocates, excluding sample PCM buffers.
+    pub const BYTES: usize = size_of::<Self>() + StringTables::HEAP;
+
+    /// Sample PCM buffer bytes held by this prepared model.
+    pub fn sample_bytes(&self) -> u64 {
+        self.notes.sample_bytes()
+    }
+}
+
 impl Engine<Modeled> {
     /// The memory [`Engine::new`] allocates, with the engine itself.
     pub const BYTES: usize = size_of::<Self>() + KEYS * CHUNK * size_of::<f32>() + Modeled::HEAP;
+}
+
+impl Engine<AnySource> {
+    /// The memory [`Engine::new`] allocates, with the engine itself.
+    pub const BYTES: usize = size_of::<Self>() + KEYS * CHUNK * size_of::<f32>() + AnySource::HEAP;
 }
 
 impl<S: Source> Engine<S> {
@@ -352,7 +401,16 @@ impl<S: Source> Engine<S> {
     }
     fn change_model(&mut self) {
         if let Some(next) = self.next.take() {
+            self.source.on_model_change();
             self.old = Some(core::mem::replace(&mut self.model, next));
+            if !self.model.sympathetic {
+                self.open = [State::default(); OPEN_GROUPS];
+                self.open_live = 0;
+            }
+            if self.model.board_scale == 0.0 {
+                self.board = [State::default(); BOARD_GROUPS];
+                self.board_live = false;
+            }
         }
         self.tuned.0 = f32::NAN; // the open strings are tuned again
     }
@@ -385,6 +443,7 @@ impl<S: Source> Engine<S> {
             decay: p.decay,
             tune: exp2f(cents / 1200.0),
             soft,
+            touch,
         };
         self.source.strike(key, &self.model.notes, &strike);
     }
@@ -548,7 +607,7 @@ impl<S: Source> Engine<S> {
             }
             let own = &mut self.own[key][..n];
             own.fill(0.0);
-            let sounds = self.source.render(key, damping[key], own, knock);
+            let sounds = self.source.render(key, &self.model.notes, damping[key], own, knock);
             any |= sounds;
             let from = k.gain;
             k.gain = if k.fading { (from - seconds / FADE).max(0.0) } else { from + (k.volume - from) * (seconds / FADE).min(1.0) };
@@ -573,7 +632,9 @@ impl<S: Source> Engine<S> {
             }
         }
 
-        self.answer(p, &damping, pedal, bridge, left, right);
+        if self.model.sympathetic {
+            self.answer(p, &damping, pedal, bridge, left, right);
+        }
         self.board(p, bridge, knock, left, right, was[BOARD_LEVEL]);
 
         let g = self.glide;
@@ -671,19 +732,24 @@ impl<S: Source> Engine<S> {
             let rate = self.model.rate;
             let (damper_fall, pedal_fall) = (1.0 - 55.0 / rate, 1.0 - 14.0 / rate);
             let color = (TAU as f32 * 900.0 / rate).min(1.0);
-            for x in bridge.iter_mut() {
+            let direct = self.model.board_scale == 0.0;
+            for (i, x) in bridge.iter_mut().enumerate() {
                 self.random = next_random(self.random);
                 let white = self.random as i32 as f32 * (1.0 / 2_147_483_648.0);
                 self.noise_low += (white * (0.030 * self.damper_noise + 0.022 * self.pedal_noise) - self.noise_low) * color;
                 self.damper_noise *= damper_fall;
                 self.pedal_noise *= pedal_fall;
                 *x += self.noise_low;
+                if direct {
+                    left[i] += self.noise_low;
+                    right[i] += self.noise_low;
+                }
             }
             if self.damper_noise + self.pedal_noise < 1.0e-5 {
                 (self.damper_noise, self.pedal_noise, self.noise_low) = (0.0, 0.0, 0.0);
             }
         }
-        if !self.board_live && bridge.iter().all(|x| *x == 0.0) {
+        if self.model.board_scale == 0.0 || (!self.board_live && bridge.iter().all(|x| *x == 0.0)) {
             return;
         }
         let n = bridge.len();
@@ -717,9 +783,10 @@ impl<S: Source> Engine<S> {
             }
             *state = s;
         }
+        let board_scale = self.model.board_scale;
         let slope = (self.glide[BOARD_LEVEL] - was) / n as f32;
         for i in 0..n {
-            let level = BOARD * (was + slope * (i + 1) as f32);
+            let level = board_scale * (was + slope * (i + 1) as f32);
             left[i] += fold(&to_left[i]) * level;
             right[i] += fold(&to_right[i]) * level;
         }

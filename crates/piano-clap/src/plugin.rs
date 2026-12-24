@@ -3,7 +3,7 @@
 use crate::choice::{Choice, Chosen, Item, MODEL_PICKER};
 use crate::denormals::Ftz;
 use crate::{model, params};
-use oscairn_piano_core::{Engine, Model, Modeled, Prepared, FIRST_KEY, KEYS};
+use oscairn_piano_core::{AnySource, Engine, Prepared, FIRST_KEY, KEYS};
 use oscairn_plugin::clap_sys::events::CLAP_NOTE_EXPRESSION_VOLUME;
 use oscairn_plugin::{Asset, AudioPort, Block, Descriptor, Event, Host, Memory, Note, NotePort, Param, Params, Plugin, Status, VoiceContext, VoiceNote};
 use serde_json::{json, Value};
@@ -19,7 +19,7 @@ pub struct Piano {
     host: Host,
     choice: Arc<Choice>,
     /// While active.
-    engine: Option<Box<Engine>>,
+    engine: Option<Box<Engine<AnySource>>>,
     /// The host's note of each sounding key.
     notes: [Option<Note>; KEYS],
 }
@@ -41,7 +41,7 @@ impl Piano {
     fn named(notes: &[Option<Note>; KEYS], asked: Note) -> impl Iterator<Item = usize> + '_ {
         notes.iter().enumerate().filter(move |(_, n)| n.is_some_and(|n| matches(&n, &asked))).map(|(k, _)| k)
     }
-    fn controller(engine: &mut Engine, number: u8, value: u8, p: &oscairn_piano_core::Params) {
+    fn controller(engine: &mut Engine<AnySource>, number: u8, value: u8, p: &oscairn_piano_core::Params) {
         let position = f32::from(value) / 127.0;
         match number {
             64 => engine.set_sustain(position, p),
@@ -166,7 +166,7 @@ impl Plugin for Piano {
     }
     fn load(&mut self, _version: u32, body: &[u8], _params: &Params) -> Result<(), String> {
         if body.is_empty() {
-            self.choice.choose(Chosen { item: None, missing: false, model: Model::oscairn() });
+            self.choice.choose(Chosen::oscairn());
             return Ok(());
         }
         let v: Value = serde_json::from_slice(body).map_err(|e| format!("the saved model choice is not JSON: {e}"))?;
@@ -178,14 +178,18 @@ impl Plugin for Piano {
         Ok(())
     }
     fn assets(&self, out: &mut Vec<Asset>) {
-        if let Some(item) = &self.choice.chosen().item {
+        let chosen = self.choice.chosen();
+        if let Some(item) = &chosen.item {
             out.push(Asset { library: String::new(), path: format!("{}:{}", model::FORMAT, item.id), sha256: item.sha256.clone(), optional: true });
+        }
+        for dep in &chosen.deps {
+            out.push(Asset { library: String::new(), path: dep.path.clone(), sha256: dep.sha256.clone(), optional: true });
         }
     }
     fn memory(&self, _rate: f64, _max_frames: u32) -> Option<Memory> {
         // The tables twice, for a model changing while it plays.
-        let bytes = size_of::<Self>() + Engine::<Modeled>::BYTES + 2 * Prepared::<Modeled>::BYTES;
-        Some(Memory { shared_bytes: 0, context_bytes: bytes as u64, asset_bytes: 0 })
+        let bytes = size_of::<Self>() + Engine::<AnySource>::BYTES + 2 * Prepared::<AnySource>::BYTES;
+        Some(Memory { shared_bytes: 0, context_bytes: bytes as u64, asset_bytes: self.choice.sample_bytes() })
     }
 
     fn set_voice_limits(&mut self, limit: u32, _contexts: &[VoiceContext]) {

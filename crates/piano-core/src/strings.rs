@@ -348,18 +348,8 @@ impl Voice {
     }
 }
 
-impl Source for Modeled {
-    type Tables = StringTables;
-
-    fn new() -> Modeled {
-        Modeled { voices: alloc::vec![REST_VOICE; KEYS].into_boxed_slice() }
-    }
-
-    fn strike(&mut self, key: usize, tables: &StringTables, strike: &Strike) {
-        self.voices[key].strike(&tables.keys[key], tables, strike);
-    }
-
-    fn render(&mut self, key: usize, damping: f32, out: &mut [f32], knock: &mut [f32]) -> bool {
+impl Modeled {
+    pub(crate) fn render_key(&mut self, key: usize, damping: f32, out: &mut [f32], knock: &mut [f32]) -> bool {
         let voice = &mut self.voices[key];
         let mut sum = [[0.0; 4]; CHUNK];
         let sum = &mut sum[..out.len()];
@@ -382,6 +372,22 @@ impl Source for Modeled {
             *out += fold(s);
         }
         voice.felt.active || voice.live != 0
+    }
+}
+
+impl Source for Modeled {
+    type Tables = StringTables;
+
+    fn new() -> Modeled {
+        Modeled { voices: alloc::vec![REST_VOICE; KEYS].into_boxed_slice() }
+    }
+
+    fn strike(&mut self, key: usize, tables: &StringTables, strike: &Strike) {
+        self.voices[key].strike(&tables.keys[key], tables, strike);
+    }
+
+    fn render(&mut self, key: usize, _tables: &StringTables, damping: f32, out: &mut [f32], knock: &mut [f32]) -> bool {
+        self.render_key(key, damping, out, knock)
     }
 
     fn scale(&mut self, key: usize, gain: f32) {
@@ -411,7 +417,7 @@ mod tests {
     const RATE: f64 = 48_000.0;
 
     fn blow(speed: f32, hardness: f32, strike_point: f32) -> Strike {
-        Strike { speed, hardness, strike_point, detune: 1.0, decay: 1.0, tune: 1.0, soft: 0.0 }
+        Strike { speed, hardness, strike_point, detune: 1.0, decay: 1.0, tune: 1.0, soft: 0.0, touch: 0.5 }
     }
 
     /// The energy a voice's modes hold, in joules, from the listener's units back to the string's.
@@ -445,7 +451,7 @@ mod tests {
                 let mut pushed = 0.0;
                 while source.voices[key].felt.active {
                     let (mut out, mut knock) = ([0.0; 16], [0.0; 16]);
-                    source.render(key, 1.0, &mut out, &mut knock);
+                    source.render(key, &tables, 1.0, &mut out, &mut knock);
                     assert!(knock.iter().all(|f| *f >= 0.0 && f.is_finite()), "key {key}");
                     pushed += knock.iter().sum::<f32>();
                     most = most.max(string_energy(&source.voices[key], &tables.keys[key]));
@@ -465,7 +471,7 @@ mod tests {
         // Strike at an eighth of the length: partials 8, 16, ... rest there.
         source.strike(key, &tables, &blow(2.0, 1.0, 0.125 / tables.keys[key].strike_point));
         while source.voices[key].felt.active {
-            source.render(key, 1.0, &mut [0.0; 64], &mut [0.0; 64]);
+            source.render(key, &tables, 1.0, &mut [0.0; 64], &mut [0.0; 64]);
         }
         let size = |n: usize| {
             let (g, i) = place(n - 1, false);
