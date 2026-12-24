@@ -221,6 +221,25 @@ fn a_held_string_answers_another_note() {
 }
 
 #[test]
+fn the_open_strings_sound_the_same_in_blocks_of_any_length() {
+    let play = |block: usize| {
+        let mut rig = Rig::with(Rig::strings_only());
+        rig.sustain(1.0).strike(C3, 0.7).strike(E4, 0.5);
+        // The hammers' contact ends with a block, so let them go first.
+        rig.mono(0.1);
+        let n = (0.4 * RATE) as usize;
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        for (l, r) in l.chunks_mut(block).zip(r.chunks_mut(block)) {
+            rig.e.render(&rig.p, l, r, |_, _| {});
+        }
+        l
+    };
+    let (even, odd) = (play(64), play(37));
+    let most = even.iter().zip(&odd).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(most < 1.0e-3 * peak(&even), "{most} against {}", peak(&even));
+}
+
+#[test]
 fn the_pedal_opens_every_string() {
     let ring = |p: Params| {
         let mut e = Rig::with(p);
