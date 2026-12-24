@@ -342,7 +342,7 @@ fn a_choice_that_cannot_be_played_is_refused_and_changes_nothing() {
         (MODEL_PICKER, "org.example.type", good, "one picker"),
         (MODEL_PICKER, model::FORMAT, item("com.example.good", "", &folder.0.join("none.json")), "cannot be read"),
         (MODEL_PICKER, model::FORMAT, item("com.example.other", "", &path), "not com.example.other"),
-        (MODEL_PICKER, model::FORMAT, item("h", "", &hybrid), "newer Oscairn Piano"),
+        (MODEL_PICKER, model::FORMAT, item("h", "", &hybrid), "must have \"notes\""),
         (MODEL_PICKER, model::FORMAT, item("h", "", Path::new("")), "no id or path"),
     ] {
         let said = r.choose(picker, type_, Some(&item)).unwrap_err();
@@ -377,5 +377,143 @@ fn it_offers_what_a_host_asks_an_instrument_for() {
     for name in [sys::OSCAIRN_EXT_ITEM_CHOICE.as_slice(), sys::OSCAIRN_EXT_ASSET_DEPENDENCIES, sys::OSCAIRN_EXT_VOICE_BUDGET, sys::OSCAIRN_EXT_MEMORY] {
         // SAFETY: as above.
         assert!(unsafe { r.h.extension::<u8>(name) }.is_some());
+    }
+}
+
+/// Encodes mono 48 kHz 16-bit PCM into verbatim 256-sample FLAC blocks for synthetic `.osp` test fixtures.
+fn encode_verbatim_flac(pcm: &[i16]) -> (Vec<u8>, Vec<u32>) {
+    use samplepack::flac;
+    let mut data = Vec::new();
+    let mut table = vec![0u32];
+    for (idx, chunk) in pcm.chunks(256).enumerate() {
+        // 256 samples (bcode=8), 48 kHz (rcode=10), mono (0), 16-bit (4).
+        let mut frame = vec![0xFF, 0xF8, (8 << 4) | 10, 4 << 1];
+        let mut num = [0u8; 7];
+        let nlen = flac::coded_number(idx as u32, &mut num);
+        frame.extend_from_slice(&num[..nlen]);
+        frame.push(flac::crc8(&frame));
+        // Verbatim subframe: 0b0_000001_0 = 0x02, then big-endian i16 samples.
+        frame.push(0x02);
+        for &s in chunk {
+            frame.extend_from_slice(&s.to_be_bytes());
+        }
+        let crc = flac::crc16(&frame);
+        frame.extend_from_slice(&crc.to_be_bytes());
+        data.extend_from_slice(&frame);
+        table.push(data.len() as u32);
+    }
+    (data, table)
+}
+
+/// Writes a synthetic `.osp` pack containing one or more mono 48 kHz samples, returning their SampleIds.
+fn write_synthetic_pack(path: &Path, samples: &[Vec<i16>]) -> Vec<[u8; 32]> {
+    use samplepack::pack::{self, IndexEntry, RecordParams, VerifyScratch, PAGE};
+    let mut file = vec![0u8; PAGE];
+    pack::write_pack_header(&mut file).unwrap();
+    let mut vs = VerifyScratch::new();
+    let mut entries = Vec::new();
+    let mut ids = Vec::new();
+    for pcm in samples {
+        let (frame_data, table) = encode_verbatim_flac(pcm);
+        let p = RecordParams {
+            channels: 1,
+            rate: 48_000,
+            block_size: 256,
+            frames: pcm.len() as u32,
+            window: 0,
+            credit: "synthetic test",
+            frame_data: &frame_data,
+            table: &table,
+        };
+        let len = pack::record_len(&p).unwrap();
+        let offset = file.len() as u64;
+        let mut rec = vec![0u8; len];
+        let info = pack::write_record(&p, &mut vs, &mut rec).unwrap();
+        file.extend_from_slice(&rec);
+        entries.push(IndexEntry { id: info.id, offset, length: len as u64, preload: PAGE as u64 });
+        ids.push(info.id);
+    }
+    let tlen = pack::trailer_len(entries.len()).unwrap();
+    let toff = file.len() as u64;
+    let mut trailer = vec![0u8; tlen];
+    pack::write_trailer(&entries, toff, &mut trailer).unwrap();
+    file.extend_from_slice(&trailer);
+    std::fs::write(path, &file).unwrap();
+    ids
+}
+
+fn write_synthetic_waveform(path: &Path, ids: &[[u8; 32]]) -> [u8; 32] {
+    use samplepack::waveform::{self, KeyBank, Waveform};
+    let banks = [
+        KeyBank { key_lo: 21, key_hi: 108, vel_lo: 1, vel_hi: 63, root: 69, sample: 0, ..Default::default() },
+        KeyBank { key_lo: 21, key_hi: 108, vel_lo: 64, vel_hi: 127, root: 69, sample: 1, ..Default::default() },
+    ];
+    let len = waveform::file_len(&banks, ids).unwrap();
+    let mut buf = vec![0u8; len];
+    waveform::build(&banks, ids, &mut buf).unwrap();
+    let wf_id = Waveform::parse(&buf).unwrap().id();
+    std::fs::write(path, &buf).unwrap();
+    wf_id
+}
+
+#[test]
+fn sampled_and_hybrid_models_load_play_and_report_assets_and_memory() {
+    let folder = Folder::new("sampled-hybrid");
+    let sine = |hz: f64, amp: f64| -> Vec<i16> {
+        (0..4096)
+            .map(|i| {
+                let t = i as f64 / 48_000.0;
+                (amp * (-t * 2.0).exp() * (std::f64::consts::TAU * hz * t).sin() * 28_000.0) as i16
+            })
+            .collect()
+    };
+    let ids = write_synthetic_pack(&folder.0.join("piano.osp"), &[sine(440.0, 0.35), sine(440.0, 0.85)]);
+    let wf_id = write_synthetic_waveform(&folder.0.join("notes.owf"), &ids);
+    let wf_hex: String = wf_id.iter().map(|b| format!("{b:02x}")).collect();
+
+    for source in ["sampled", "hybrid"] {
+        let doc_path = folder.0.join(format!("{source}.json"));
+        let model_id = format!("com.example.{source}");
+        let text = format!(
+            r#"{{"format": "{}", "version": 1, "info": {{"id": "{model_id}", "name": "{source}"}}, "source": "{source}", "notes": {{"waveform": "notes.owf"}}}}"#,
+            model::FORMAT
+        );
+        std::fs::write(&doc_path, text).unwrap();
+        let it = item(&model_id, &"b".repeat(64), &doc_path);
+
+        let mut r = Rig::new();
+        r.choose(MODEL_PICKER, model::FORMAT, Some(&it)).unwrap();
+        // Assets list the model item, waveform, and both samples.
+        let assets = r.assets();
+        assert!(assets.iter().any(|(p, _, _)| p == &format!("{}:{model_id}", model::FORMAT)));
+        assert!(assets.iter().any(|(p, _, _)| p == &format!("waveform:{wf_hex}")));
+        assert_eq!(assets.iter().filter(|(p, _, _)| p.starts_with("sample:")).count(), 2);
+
+        // Memory reports non-zero asset_bytes for loaded PCM.
+        // SAFETY: live plugin and valid memory extension table.
+        let mem = unsafe {
+            let m = r.h.extension::<sys::oscairn_plugin_memory>(sys::OSCAIRN_EXT_MEMORY).unwrap();
+            let mut info = sys::oscairn_memory_t::default();
+            assert!(m.estimate.unwrap()(r.h.plugin(), 48_000.0, 128, &mut info));
+            info
+        };
+        assert!(mem.asset_bytes > 0, "{source}: expected asset_bytes > 0");
+
+        // Zero allocations on the audio thread while playing soft & loud notes + sustain pedal.
+        let (soft_peak, _, _) = r.block(&[on(1, 69, 0.3)]);
+        let (soft_more, _, _) = r.blocks(10);
+        let soft = soft_peak.max(soft_more);
+        r.block(&[Send::Choke { time: 0, id: 1, key: 69 }]);
+        r.blocks(20);
+        let (loud_peak, _, _) = r.block(&[on(2, 69, 0.95)]);
+        let (loud_more, _, _) = r.blocks(10);
+        let loud = loud_peak.max(loud_more);
+        assert!(soft > 0.01 && loud > soft * 1.4, "{source}: soft={soft} loud={loud}");
+
+        // Switching back to built-in Oscairn while playing succeeds cleanly with zero audio-thread allocs.
+        r.choose(MODEL_PICKER, model::FORMAT, None).unwrap();
+        r.blocks(4);
+        r.h.main_thread();
+        assert_eq!(r.chosen(), None);
     }
 }

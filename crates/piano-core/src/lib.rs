@@ -14,11 +14,13 @@ mod eq;
 mod math;
 mod model;
 mod modes;
+mod sampled;
 mod source;
 mod strings;
 
-pub use engine::{prepare, Engine, Params, Prepared};
+pub use engine::{prepare, prepare_any, prepare_sampled, Engine, Params, Prepared};
 pub use model::{Board, BoardMode, Curve, Damper, Hammer, Model, Strings, BOARD_MODES, CURVE_POINTS, PARTIALS};
+pub use sampled::{AnySource, AnyTables, SampleBank, SampleRegion, SampleTables, Sampled, SourceKind};
 pub use source::{Source, Strike};
 pub use strings::{Modeled, StringTables};
 

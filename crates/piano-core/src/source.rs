@@ -18,6 +18,8 @@ pub struct Strike {
     pub tune: f32,
     /// The soft pedal's shift of the action, 0 to 1.
     pub soft: f32,
+    /// Velocity after the velocity curve, 0 to 1.
+    pub touch: f32,
 }
 
 /// One voice for each key, since a piano has one set of strings for each: a key struck again strikes what still
@@ -33,8 +35,10 @@ pub trait Source {
     fn strike(&mut self, key: usize, tables: &Self::Tables, strike: &Strike);
     /// Adds the next `out.len()` samples (at most [`crate::CHUNK`]) of `key` to `out`, multiplying what sounds by
     /// `damping` every sample (1: undamped), and the force of its hammer, in newtons, to `knock`. False once silent.
-    fn render(&mut self, key: usize, damping: f32, out: &mut [f32], knock: &mut [f32]) -> bool;
+    fn render(&mut self, key: usize, tables: &Self::Tables, damping: f32, out: &mut [f32], knock: &mut [f32]) -> bool;
     /// Scales what sounds, at once (0 ends it).
     fn scale(&mut self, key: usize, gain: f32);
     fn reset(&mut self);
+    /// Called at the silent boundary when the engine swaps to a new prepared model.
+    fn on_model_change(&mut self) {}
 }

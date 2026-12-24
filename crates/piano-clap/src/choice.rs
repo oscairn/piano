@@ -5,18 +5,19 @@
 //! The SDK at the pinned commit has no `oscairn.item-choice`, so the factory here hands out a copy of its `clap_plugin`
 //! with that extension added. The SDK finds its instance through `plugin_data`, which the copy keeps, so all its
 //! callbacks work on the copy as they are.
-use crate::model;
+use crate::model::{self, AssetDep, SampleResolver};
 use crate::plugin::Piano;
-use oscairn_piano_core::{prepare, Model, Modeled, Prepared};
+use oscairn_piano_core::{prepare_any, AnySource, Model, Prepared, SampleBank, SourceKind};
 use oscairn_plugin::clap_sys::ext::state::{clap_host_state, CLAP_EXT_STATE};
 use oscairn_plugin::clap_sys::factory::plugin_factory::{clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID};
 use oscairn_plugin::clap_sys::host::clap_host;
 use oscairn_plugin::clap_sys::plugin::{clap_plugin, clap_plugin_descriptor};
 use oscairn_plugin::sys;
 use oscairn_plugin::{Class, Factory};
+use oscairn_sample_io::Found;
 use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{from_ref, null, null_mut};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,7 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// The `item-picker`'s id in `Layouts/piano.json`; part of the saved state.
 pub const MODEL_PICKER: &str = "model";
 
-type Tables = Prepared<Modeled>;
+type Tables = Prepared<AnySource>;
 
 /// An installed item, as a state names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,7 +40,16 @@ pub struct Chosen {
     pub item: Option<Item>,
     /// The item is not installed: Oscairn plays, and the state keeps naming the item.
     pub missing: bool,
+    pub source: SourceKind,
     pub model: Model,
+    pub samples: Option<SampleBank>,
+    pub deps: Vec<AssetDep>,
+}
+
+impl Chosen {
+    pub fn oscairn() -> Chosen {
+        Chosen { item: None, missing: false, source: SourceKind::Modeled, model: Model::oscairn(), samples: None, deps: Vec::new() }
+    }
 }
 
 /// Shared by the plugin and the host's main-thread calls about its model. The audio thread only touches `next` and
@@ -65,7 +75,7 @@ thread_local! {
 
 impl Choice {
     fn new(host: *const clap_host) -> Choice {
-        let chosen = Mutex::new(Chosen { item: None, missing: false, model: Model::oscairn() });
+        let chosen = Mutex::new(Chosen::oscairn());
         Choice { host, chosen, rate: AtomicU64::new(0), next: AtomicPtr::new(null_mut()), old: AtomicPtr::new(null_mut()) }
     }
     /// The instance's Choice, inside `init`; its own outside.
@@ -87,7 +97,7 @@ impl Choice {
     /// [main-thread] Plays `chosen`: from the next block when active, else from the activation.
     pub fn choose(&self, chosen: Chosen) {
         let rate = f64::from_bits(self.rate.load(Relaxed));
-        let next = if rate > 0.0 { Box::into_raw(prepare(&chosen.model, rate)) } else { null_mut() };
+        let next = if rate > 0.0 { Box::into_raw(prepare_any(&chosen.model, chosen.source, chosen.samples.clone(), rate)) } else { null_mut() };
         *self.chosen() = chosen;
         free(self.next.swap(next, AcqRel));
         self.collect();
@@ -96,7 +106,12 @@ impl Choice {
     pub fn activate(&self, rate: f64) -> Box<Tables> {
         self.deactivate();
         self.rate.store(rate.to_bits(), Relaxed);
-        prepare(&self.chosen().model, rate)
+        let c = self.chosen();
+        prepare_any(&c.model, c.source, c.samples.clone(), rate)
+    }
+    /// [main-thread] Bytes of PCM sample buffers held by the chosen model.
+    pub fn sample_bytes(&self) -> u64 {
+        self.chosen().samples.as_ref().map_or(0, SampleBank::bytes)
     }
     /// [main-thread]
     pub fn deactivate(&self) {
@@ -128,9 +143,11 @@ impl Choice {
         let installed = self.installed();
         let same = |i: &(Item, String), id: bool, sha: bool| (!id || i.0.id == wanted.id) && (!sha || i.0.sha256 == wanted.sha256);
         let found = [(true, true), (false, true), (true, false)].iter().find_map(|&(id, sha)| installed.iter().find(|i| same(i, id, sha)));
-        self.choose(match found.and_then(|(item, path)| model::read(Path::new(path)).ok().map(|(_, model)| (item, model))) {
-            Some((item, model)) => Chosen { item: Some(item.clone()), missing: false, model },
-            None => Chosen { item: Some(wanted), missing: true, model: Model::oscairn() },
+        self.choose(match found.and_then(|(item, path)| model::load(Path::new(path), self).ok().map(|loaded| (item, loaded))) {
+            Some((item, (parsed, samples, deps))) => {
+                Chosen { item: Some(item.clone()), missing: false, source: parsed.source, model: parsed.model, samples, deps }
+            }
+            None => Chosen { item: Some(wanted), missing: true, ..Chosen::oscairn() },
         });
     }
     /// The installed models this build reads, with their documents' paths, in the host's order.
@@ -155,6 +172,55 @@ impl Choice {
                 f(self.host);
             }
         }
+    }
+}
+
+impl SampleResolver for Choice {
+    fn resolve_waveform(&self, hex_id: &str) -> Option<PathBuf> {
+        // SAFETY: the host's table for `oscairn.assets`, on the main thread.
+        let assets = unsafe {
+            extension::<sys::oscairn_host_assets>(self.host, sys::OSCAIRN_EXT_ASSETS)
+                .or_else(|| extension::<sys::oscairn_host_assets>(self.host, sys::OSCAIRN_EXT_ASSETS_DRAFT_4))
+        }?;
+        let resolve = assets.resolve?;
+        let mut reference = sys::oscairn_asset_ref::default();
+        // SAFETY: fixed-size arrays in `reference`.
+        unsafe {
+            write(&format!("waveform:{hex_id}"), reference.path.as_mut_ptr(), reference.path.len());
+            write(hex_id, reference.sha256.as_mut_ptr(), reference.sha256.len());
+        }
+        let mut path = [0 as c_char; 4096];
+        let mut message = [0 as c_char; 256];
+        // SAFETY: host's `resolve` on the main thread with valid buffers.
+        let ok = unsafe { resolve(self.host, &mut reference, path.as_mut_ptr(), path.len() as u32, message.as_mut_ptr(), message.len() as u32) };
+        ok.then(|| text(&path).map(PathBuf::from)).flatten()
+    }
+
+    fn resolve_sample(&self, hex_id: &str, raw_id: &[u8; 32]) -> Result<Option<Found>, String> {
+        // SAFETY: the host's table for `oscairn.assets`, on the main thread.
+        let Some(assets) = (unsafe {
+            extension::<sys::oscairn_host_assets>(self.host, sys::OSCAIRN_EXT_ASSETS)
+                .or_else(|| extension::<sys::oscairn_host_assets>(self.host, sys::OSCAIRN_EXT_ASSETS_DRAFT_4))
+        }) else {
+            return Ok(None);
+        };
+        let Some(resolve_sample) = assets.resolve_sample else { return Ok(None) };
+        let mut reference = sys::oscairn_asset_ref::default();
+        // SAFETY: fixed-size arrays in `reference`.
+        unsafe {
+            write(&format!("sample:{hex_id}"), reference.path.as_mut_ptr(), reference.path.len());
+            write(hex_id, reference.sha256.as_mut_ptr(), reference.sha256.len());
+        }
+        let mut path = [0 as c_char; 4096];
+        let mut message = [0 as c_char; 256];
+        let mut at = sys::oscairn_sample_location::default();
+        // SAFETY: host's `resolve_sample` on the main thread with valid buffers.
+        let ok = unsafe { resolve_sample(self.host, &reference, path.as_mut_ptr(), path.len() as u32, &mut at, message.as_mut_ptr(), message.len() as u32) };
+        if !ok {
+            return Ok(None);
+        }
+        let path = text(&path).ok_or("the host gave no sample path")?;
+        Found::at(Path::new(&path), at.offset, raw_id, at.length, at.preload).map(Some)
     }
 }
 
@@ -311,13 +377,13 @@ unsafe extern "C" fn set_item(
         if !known {
             return Err(format!("the piano has one picker, \"{MODEL_PICKER}\", for {}", model::FORMAT));
         }
-        let Some(item) = item else { return Ok(Chosen { item: None, missing: false, model: Model::oscairn() }) };
+        let Some(item) = item else { return Ok(Chosen::oscairn()) };
         let (item, path) = read_item(item).ok_or("the item has no id or path")?;
-        let (id, model) = model::read(Path::new(&path))?;
-        if id != item.id {
-            return Err(format!("the model's id is {id}, not {}", item.id));
+        let (parsed, samples, deps) = model::load(Path::new(&path), choice.as_ref())?;
+        if parsed.id != item.id {
+            return Err(format!("the model's id is {}, not {}", parsed.id, item.id));
         }
-        Ok(Chosen { item: Some(item), missing: false, model })
+        Ok(Chosen { item: Some(item), missing: false, source: parsed.source, model: parsed.model, samples, deps })
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(chosen)).unwrap_or_else(|_| Err("the model could not be read".into())) {
         Ok(chosen) => {
