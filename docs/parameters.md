@@ -11,7 +11,7 @@ sounding string keeps what it was struck with, except that Tuning Stretch and Fi
 | Id | Name | Page | Minimum | Maximum | Default | What it does |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | Level | Piano | -60.00 dB | 12.00 dB | 0.00 dB | The volume. -60 dB is off, as for every level here |
-| 2 | Polyphony Limit | Piano | 8 | 88 | 64 | Notes at once, at most. Past it the least heard gives way within 3 ms: damped notes first, then those a pedal keeps, held keys last |
+| 2 | Polyphony Limit | Piano | 1 | 256 | 256 | Notes at once, at most. Past it the least heard gives way within 3 ms: damped notes first, then those a pedal keeps, held keys last |
 | 3 | Fine Tune | Piano | -100.00 cents | 100.00 cents | 0.00 cents | The whole piano's pitch, for notes struck from now on |
 | 4 | Velocity Curve | Hammer | -100.00 % | 100.00 % | 0.00 % | Below 0 soft touches speak louder, above 0 they take more force |
 | 5 | Hammer Hardness | Hammer | -100.00 % | 100.00 % | 0.00 % | The felt's stiffness: harder is brighter, most of all in loud notes |
@@ -45,4 +45,5 @@ sounding string keeps what it was struck with, except that Tuning Stretch and Fi
 | CC 120, 121, 123 to 127 | All sound off, controllers reset, all notes off |
 
 Pitch bend and the modulation wheel do nothing, as on a piano. The piano has the keys 21 (A0) to 108 (C8); notes outside
-end at once. Every key has one voice: a key struck again strikes the string as it is then moving.
+end at once. Modeled pianos have one physical string set per key (a key struck again strikes the moving string); sampled
+and hybrid models support up to 256 overlapping voices across repeated strikes.

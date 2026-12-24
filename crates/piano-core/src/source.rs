@@ -32,12 +32,17 @@ pub trait Source {
     type Tables;
 
     fn new() -> Self;
-    fn strike(&mut self, key: usize, tables: &Self::Tables, strike: &Strike);
-    /// Adds the next `out.len()` samples (at most [`crate::CHUNK`]) of `key` to `out`, multiplying what sounds by
-    /// `damping` every sample (1: undamped), and the force of its hammer, in newtons, to `knock`. False once silent.
-    fn render(&mut self, key: usize, tables: &Self::Tables, damping: f32, out: &mut [f32], knock: &mut [f32]) -> bool;
+    /// True if this source allows multiple simultaneous voices on the same key (e.g. sampled playback).
+    fn polyphonic_keys(_tables: &Self::Tables) -> bool {
+        false
+    }
+    fn strike(&mut self, slot: usize, key: usize, tables: &Self::Tables, strike: &Strike);
+    /// Adds the next `out.len()` samples (at most [`crate::CHUNK`]) of `slot` (playing `key`) to `out`, multiplying
+    /// what sounds by `damping` every sample (1: undamped), and the force of its hammer, in newtons, to `knock`.
+    /// False once silent.
+    fn render(&mut self, slot: usize, key: usize, tables: &Self::Tables, damping: f32, out: &mut [f32], knock: &mut [f32]) -> bool;
     /// Scales what sounds, at once (0 ends it).
-    fn scale(&mut self, key: usize, gain: f32);
+    fn scale(&mut self, slot: usize, gain: f32);
     fn reset(&mut self);
     /// Called at the silent boundary when the engine swaps to a new prepared model.
     fn on_model_change(&mut self) {}

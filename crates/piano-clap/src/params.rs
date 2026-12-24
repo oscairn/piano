@@ -43,7 +43,7 @@ const fn level(id: u32, name: &'static str) -> Param {
 /// In the order of their ids, which [`read`] relies on.
 pub const PARAMS: &[Param] = &[
     level(LEVEL, "Level").module("Piano").role(OSCAIRN_ROLE_LEVEL).priority(1),
-    Param::new(POLYPHONY, "Polyphony Limit", 8.0, 88.0, 64.0).stepped().module("Piano").priority(23),
+    Param::new(POLYPHONY, "Polyphony Limit", 1.0, core::MAX_POLYPHONY as f64, core::MAX_POLYPHONY as f64).stepped().module("Piano").priority(23),
     Param::new(FINE_TUNE, "Fine Tune", -100.0, 100.0, 0.0).unit("cents").module("Piano").priority(12),
     percent(VELOCITY_CURVE, "Velocity Curve", -100.0, 100.0, 0.0).module("Hammer").priority(6),
     percent(HARDNESS, "Hammer Hardness", -100.0, 100.0, 0.0).module("Hammer").priority(3),

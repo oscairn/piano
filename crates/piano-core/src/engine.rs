@@ -9,7 +9,7 @@ use crate::modes::{fold, retune, Lane, State, Sum, Turn, LANES};
 use crate::sampled::{AnySource, AnyTables, SampleBank, SampleTables, Sampled, SourceKind};
 use crate::source::{Source, Strike};
 use crate::strings::{partial_hz, partial_loss, radiation, Modeled, StringTables};
-use crate::{CHUNK, FIRST_KEY, KEYS};
+use crate::{CHUNK, FIRST_KEY, KEYS, MAX_POLYPHONY};
 use alloc::boxed::Box;
 use alloc::vec;
 use core::f64::consts::{LN_10, TAU};
@@ -76,7 +76,7 @@ impl Default for Params {
     fn default() -> Params {
         Params {
             level_db: 0.0,
-            polyphony: 64,
+            polyphony: MAX_POLYPHONY,
             fine_tune_cents: 0.0,
             velocity_curve: 0.0,
             hardness: 0.0,
@@ -226,7 +226,8 @@ pub fn prepare_any(model: &Model, kind: SourceKind, bank: Option<SampleBank>, ra
 }
 
 #[derive(Clone, Copy)]
-struct Key {
+struct VoiceSlot {
+    key: u8,
     held: bool,
     /// Caught by the sostenuto pedal.
     caught: bool,
@@ -242,7 +243,7 @@ struct Key {
     peak: f32,
 }
 
-const KEY: Key = Key { held: false, caught: false, lift: 0.0, active: false, fading: false, volume: 1.0, gain: 1.0, peak: 0.0 };
+const VOICE_SLOT: VoiceSlot = VoiceSlot { key: 0, held: false, caught: false, lift: 0.0, active: false, fading: false, volume: 1.0, gain: 1.0, peak: 0.0 };
 
 /// The levels that glide.
 const LEVEL: usize = 0;
@@ -270,8 +271,10 @@ pub struct Engine<S: Source = Modeled> {
     next: Option<Box<Prepared<S>>>,
     old: Option<Box<Prepared<S>>>,
     source: S,
-    keys: [Key; KEYS],
-    /// Each voice's last run, so that an open string can be driven by every note but its own key's.
+    voices: Box<[VoiceSlot]>,
+    /// Physical damper lift per key (0..=1), for sympathetic open-string resonance.
+    key_lift: [f32; KEYS],
+    /// Each key's last run, so that an open string can be driven by every note but its own key's.
     own: Box<[[f32; CHUNK]]>,
     open: [State; OPEN_GROUPS],
     open_turn: [Turn; OPEN_GROUPS],
@@ -318,12 +321,12 @@ impl Prepared<AnySource> {
 
 impl Engine<Modeled> {
     /// The memory [`Engine::new`] allocates, with the engine itself.
-    pub const BYTES: usize = size_of::<Self>() + KEYS * CHUNK * size_of::<f32>() + Modeled::HEAP;
+    pub const BYTES: usize = size_of::<Self>() + MAX_POLYPHONY * size_of::<VoiceSlot>() + KEYS * CHUNK * size_of::<f32>() + Modeled::HEAP;
 }
 
 impl Engine<AnySource> {
     /// The memory [`Engine::new`] allocates, with the engine itself.
-    pub const BYTES: usize = size_of::<Self>() + KEYS * CHUNK * size_of::<f32>() + AnySource::HEAP;
+    pub const BYTES: usize = size_of::<Self>() + MAX_POLYPHONY * size_of::<VoiceSlot>() + KEYS * CHUNK * size_of::<f32>() + AnySource::HEAP;
 }
 
 impl<S: Source> Engine<S> {
@@ -334,7 +337,8 @@ impl<S: Source> Engine<S> {
             next: None,
             old: None,
             source: S::new(),
-            keys: [KEY; KEYS],
+            voices: vec![VOICE_SLOT; MAX_POLYPHONY].into_boxed_slice(),
+            key_lift: [0.0; KEYS],
             own: vec![[0.0; CHUNK]; KEYS].into_boxed_slice(),
             open: [State::default(); OPEN_GROUPS],
             open_turn: [Turn::default(); OPEN_GROUPS],
@@ -354,7 +358,7 @@ impl<S: Source> Engine<S> {
             idle: true,
             wake: false,
             enter: false,
-            limit: KEYS,
+            limit: MAX_POLYPHONY,
         };
         e.reset();
         e
@@ -363,7 +367,8 @@ impl<S: Source> Engine<S> {
     /// Everything as [`Engine::new`] left it but the model: silent, pedals up.
     pub fn reset(&mut self) {
         self.source.reset();
-        self.keys = [KEY; KEYS];
+        self.voices.fill(VOICE_SLOT);
+        self.key_lift = [0.0; KEYS];
         self.open = [State::default(); OPEN_GROUPS];
         self.open_live = 0;
         self.board = [State::default(); BOARD_GROUPS];
@@ -415,23 +420,49 @@ impl<S: Source> Engine<S> {
         self.tuned.0 = f32::NAN; // the open strings are tuned again
     }
 
-    /// Strikes `key` (0 is A0) with a velocity of 0 to 1. A key that still sounds is the same voice, struck again.
-    /// Gives up another voice when there are as many as allowed.
-    pub fn strike(&mut self, key: usize, velocity: f32, p: &Params) {
+    /// Strikes `key` (0 is A0) with a velocity of 0 to 1. Modeled sources re-strike the key's existing physical
+    /// strings; sampled/hybrid sources allocate an independent voice slot up to [`MAX_POLYPHONY`].
+    /// Gives up another voice when there are as many as allowed. Returns the voice slot index.
+    pub fn strike(&mut self, key: usize, velocity: f32, p: &Params) -> usize {
         if key >= KEYS {
-            return;
-        }
-        if !self.keys[key].active || self.keys[key].fading {
-            self.keep(p.polyphony.min(self.limit).max(1) - 1);
-        }
-        let k = &mut self.keys[key];
-        self.wake = true;
-        if k.active {
-            // What is left of a fade, or of a volume, becomes the string's own motion.
-            self.source.scale(key, k.gain);
+            return MAX_POLYPHONY;
         }
         let touch = powf(velocity.clamp(0.0, 1.0), exp2f(p.velocity_curve * 1.2));
-        *k = Key { held: true, active: true, lift: 1.0, caught: k.caught, peak: touch, ..KEY };
+        let slot = if !S::polyphonic_keys(&self.model.notes) {
+            if !self.voices[key].active || self.voices[key].fading {
+                self.keep(p.polyphony.min(self.limit).clamp(1, MAX_POLYPHONY) - 1);
+            }
+            let v = &mut self.voices[key];
+            if v.active {
+                // What is left of a fade, or of a volume, becomes the string's own motion.
+                self.source.scale(key, v.gain);
+            }
+            let caught = v.caught;
+            *v = VoiceSlot { key: key as u8, held: true, active: true, lift: 1.0, caught, peak: touch, ..VOICE_SLOT };
+            key
+        } else {
+            self.keep(p.polyphony.min(self.limit).clamp(1, MAX_POLYPHONY) - 1);
+            let slot = self
+                .voices
+                .iter()
+                .position(|v| !v.active)
+                .or_else(|| {
+                    self.voices
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| v.fading)
+                        .min_by(|(_, a), (_, b)| (a.peak * a.gain).total_cmp(&(b.peak * b.gain)))
+                        .map(|(i, _)| i)
+                })
+                .or_else(|| self.voices.iter().enumerate().min_by(|(_, a), (_, b)| (a.peak * a.gain).total_cmp(&(b.peak * b.gain))).map(|(i, _)| i))
+                .unwrap_or(0);
+            if self.voices[slot].active {
+                self.source.scale(slot, 0.0);
+            }
+            self.voices[slot] = VoiceSlot { key: key as u8, held: true, active: true, lift: 1.0, caught: false, peak: touch, ..VOICE_SLOT };
+            slot
+        };
+        self.wake = true;
         let soft = self.soft * p.soft_depth;
         let cents = p.fine_tune_cents + p.stretch * self.model.stretch[key];
         let strike = Strike {
@@ -445,31 +476,70 @@ impl<S: Source> Engine<S> {
             soft,
             touch,
         };
-        self.source.strike(key, &self.model.notes, &strike);
+        self.source.strike(slot, key, &self.model.notes, &strike);
+        slot
     }
     /// The key comes up. Its damper falls unless a pedal holds it.
     pub fn release(&mut self, key: usize, p: &Params) {
-        self.wake = true;
-        let Some(k) = self.keys.get_mut(key) else { return };
-        if !core::mem::take(&mut k.held) || k.caught {
+        if key >= KEYS {
             return;
         }
-        let lands = FIRST_KEY + key as u8 <= self.model.damper.highest;
-        if lands && self.pedal_lift(p) < 0.5 {
-            self.damper_noise += (0.35 + (2.0 * self.keys[key].peak).min(0.65)) * gain(p.damper_noise_db);
+        self.wake = true;
+        let mut released_peak = None::<f32>;
+        for v in self.voices.iter_mut() {
+            if v.active && usize::from(v.key) == key && core::mem::take(&mut v.held) && !v.caught {
+                released_peak = Some(released_peak.map_or(v.peak, |m| m.max(v.peak)));
+            }
+        }
+        if let Some(peak) = released_peak {
+            let lands = FIRST_KEY + key as u8 <= self.model.damper.highest;
+            if lands && self.pedal_lift(p) < 0.5 {
+                self.damper_noise += (0.35 + (2.0 * peak).min(0.65)) * gain(p.damper_noise_db);
+            }
         }
     }
-    /// Ends the key's voice within 3 ms, held or not.
+    /// Releases a specific voice slot.
+    pub fn release_voice(&mut self, slot: usize, p: &Params) {
+        self.wake = true;
+        let Some(v) = self.voices.get_mut(slot) else { return };
+        if !core::mem::take(&mut v.held) || v.caught {
+            return;
+        }
+        let key = v.key;
+        let peak = v.peak;
+        let lands = FIRST_KEY + key <= self.model.damper.highest;
+        if lands && self.pedal_lift(p) < 0.5 {
+            self.damper_noise += (0.35 + (2.0 * peak).min(0.65)) * gain(p.damper_noise_db);
+        }
+    }
+    /// Ends the key's voice(s) within 3 ms, held or not.
     pub fn choke(&mut self, key: usize) {
-        if let Some(k) = self.keys.get_mut(key).filter(|k| k.active) {
-            k.fading = true;
+        for v in self.voices.iter_mut() {
+            if v.active && usize::from(v.key) == key {
+                v.fading = true;
+                self.wake = true;
+            }
+        }
+    }
+    /// Ends a specific voice slot within 3 ms, held or not.
+    pub fn choke_voice(&mut self, slot: usize) {
+        if let Some(v) = self.voices.get_mut(slot).filter(|v| v.active) {
+            v.fading = true;
             self.wake = true;
         }
     }
     /// The voice's volume, 1 for its own.
     pub fn set_volume(&mut self, key: usize, volume: f32) {
-        if let Some(k) = self.keys.get_mut(key) {
-            k.volume = volume;
+        for v in self.voices.iter_mut() {
+            if v.active && usize::from(v.key) == key {
+                v.volume = volume;
+            }
+        }
+    }
+    /// Sets a specific voice slot's volume, 1 for its own.
+    pub fn set_voice_volume(&mut self, slot: usize, volume: f32) {
+        if let Some(v) = self.voices.get_mut(slot) {
+            v.volume = volume;
         }
     }
     /// The sustain pedal, 0 (up) to 1.
@@ -482,8 +552,8 @@ impl<S: Source> Engine<S> {
     pub fn set_sostenuto(&mut self, down: bool) {
         if down != self.sostenuto {
             self.sostenuto = down;
-            for k in &mut self.keys {
-                k.caught = down && k.held;
+            for v in self.voices.iter_mut() {
+                v.caught = down && v.held;
             }
         }
     }
@@ -497,32 +567,35 @@ impl<S: Source> Engine<S> {
         }
     }
     pub fn choke_all(&mut self) {
-        for key in 0..KEYS {
-            self.choke(key);
+        for v in self.voices.iter_mut() {
+            if v.active {
+                v.fading = true;
+                self.wake = true;
+            }
         }
     }
 
     /// The most voices from now on, whatever the polyphony parameter allows; those past it fade.
     pub fn set_limit(&mut self, limit: usize) {
-        self.limit = limit.clamp(1, KEYS);
+        self.limit = limit.clamp(1, MAX_POLYPHONY);
         self.keep(self.limit);
     }
-    /// The voices that sound, fading ones included, as `(key, peak)`.
+    /// The voices that sound, fading ones included, as `(slot, peak)`.
     pub fn voices(&self) -> impl Iterator<Item = (usize, f32)> + '_ {
-        self.keys.iter().enumerate().filter(|(_, k)| k.active).map(|(i, k)| (i, k.peak))
+        self.voices.iter().enumerate().filter(|(_, v)| v.active).map(|(i, v)| (i, v.peak))
     }
     /// Fades voices until at most `most` go on: damped ones first, then those a pedal keeps, then those of held keys;
     /// the quietest of each first.
     fn keep(&mut self, most: usize) {
-        let mut playing = self.keys.iter().filter(|k| k.active && !k.fading).count();
+        let mut playing = self.voices.iter().filter(|v| v.active && !v.fading).count();
         while playing > most {
-            let rank = |k: &Key| (u8::from(k.lift > 0.0) + u8::from(k.held || k.caught), k.peak);
-            let least = self.keys.iter_mut().filter(|k| k.active && !k.fading).min_by(|a, b| {
+            let rank = |v: &VoiceSlot| (u8::from(v.lift > 0.0) + u8::from(v.held || v.caught), v.peak);
+            let least = self.voices.iter_mut().filter(|v| v.active && !v.fading).min_by(|a, b| {
                 let (a, b) = (rank(a), rank(b));
                 a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
             });
-            if let Some(k) = least {
-                k.fading = true;
+            if let Some(v) = least {
+                v.fading = true;
                 self.wake = true;
             }
             playing -= 1;
@@ -595,45 +668,70 @@ impl<S: Source> Engine<S> {
         let undamped_from = usize::from(self.model.damper.highest + 1 - FIRST_KEY);
         let pedaled = powf(1.0 - pedal, curve);
         let mut damping = [1.0; KEYS];
-        let mut any = false;
+        let mut key_held_or_caught = [false; KEYS];
+        let mut key_active = [false; KEYS];
+        for v in self.voices.iter() {
+            if v.active {
+                let k = usize::from(v.key);
+                key_active[k] = true;
+                if v.held || v.caught {
+                    key_held_or_caught[k] = true;
+                }
+            }
+        }
         for key in 0..KEYS {
-            let k = &mut self.keys[key];
-            k.lift = if k.held || k.caught || key >= undamped_from { 1.0 } else { (k.lift - seconds / DAMPER_FALL).max(0.0) };
-            let lies = if k.lift <= pedal { pedaled } else { powf(1.0 - k.lift, curve) };
-            k.lift = k.lift.max(pedal);
+            self.key_lift[key] = if key_held_or_caught[key] || key >= undamped_from { 1.0 } else { (self.key_lift[key] - seconds / DAMPER_FALL).max(0.0) };
+            let lies = if self.key_lift[key] <= pedal { pedaled } else { powf(1.0 - self.key_lift[key], curve) };
+            self.key_lift[key] = self.key_lift[key].max(pedal);
             damping[key] = 1.0 - self.model.damping[key] * lies;
-            if !k.active {
+            if key_active[key] {
+                self.own[key][..n].fill(0.0);
+            }
+        }
+
+        let mut any = false;
+        let mut voice_buf = [0.0; CHUNK];
+        for slot in 0..MAX_POLYPHONY {
+            let v = &mut self.voices[slot];
+            if !v.active {
                 continue;
             }
-            let own = &mut self.own[key][..n];
-            own.fill(0.0);
-            let sounds = self.source.render(key, &self.model.notes, damping[key], own, knock);
+            let key = usize::from(v.key);
+            v.lift = if v.held || v.caught || key >= undamped_from { 1.0 } else { (v.lift - seconds / DAMPER_FALL).max(0.0) };
+            let lies = if v.lift <= pedal { pedaled } else { powf(1.0 - v.lift, curve) };
+            v.lift = v.lift.max(pedal);
+            let voice_damping = 1.0 - self.model.damping[key] * lies;
+
+            let buf = &mut voice_buf[..n];
+            buf.fill(0.0);
+            let sounds = self.source.render(slot, key, &self.model.notes, voice_damping, buf, knock);
             any |= sounds;
-            let from = k.gain;
-            k.gain = if k.fading { (from - seconds / FADE).max(0.0) } else { from + (k.volume - from) * (seconds / FADE).min(1.0) };
-            let slope = (k.gain - from) / n as f32;
+            let from = v.gain;
+            v.gain = if v.fading { (from - seconds / FADE).max(0.0) } else { from + (v.volume - from) * (seconds / FADE).min(1.0) };
+            let slope = (v.gain - from) / n as f32;
             // Low strings to the left, as the player sits.
             let place = 0.35 * (key as f32 / (KEYS - 1) as f32 * 2.0 - 1.0);
             let mut peak = 0.0f32;
+            let own = &mut self.own[key][..n];
             for i in 0..n {
-                let x = own[i] * (from + slope * (i + 1) as f32);
-                own[i] = x;
+                let x = buf[i] * (from + slope * (i + 1) as f32);
+                own[i] += x;
                 bridge[i] += x;
                 left[i] += x * (1.0 - place);
                 right[i] += x * (1.0 + place);
                 peak = peak.max(x.abs());
             }
-            k.peak = peak;
-            let faded = k.fading && k.gain == 0.0;
-            if faded || (!sounds && !k.held) {
-                self.source.scale(key, 0.0);
-                *k = Key { lift: k.lift, caught: k.caught, ..KEY };
-                ended(key);
+            v.peak = peak;
+            let faded = v.fading && v.gain == 0.0;
+            if faded || (!sounds && !v.held) {
+                self.source.scale(slot, 0.0);
+                *v = VoiceSlot { key: v.key, lift: v.lift, caught: v.caught, ..VOICE_SLOT };
+                ended(slot);
             }
         }
 
         if self.model.sympathetic {
-            self.answer(p, &damping, pedal, bridge, left, right);
+            self.answer(p, &damping, &key_active, pedal, bridge, left, right);
         }
         self.board(p, bridge, knock, left, right, was[BOARD_LEVEL]);
 
@@ -662,7 +760,8 @@ impl<S: Source> Engine<S> {
     }
 
     /// The open strings answer the notes at the bridge; what they sound joins it, but never drives them again.
-    fn answer(&mut self, p: &Params, damping: &[f32; KEYS], pedal: f32, bridge: &mut [f32], left: &mut [f32], right: &mut [f32]) {
+    #[allow(clippy::too_many_arguments)]
+    fn answer(&mut self, p: &Params, damping: &[f32; KEYS], key_active: &[bool; KEYS], pedal: f32, bridge: &mut [f32], left: &mut [f32], right: &mut [f32]) {
         let level = self.glide[RESONANCE] * (1.0 + (self.glide[PEDAL_RESONANCE] - 1.0) * pedal);
         let tuning = (p.fine_tune_cents, p.stretch);
         if self.tuned != tuning {
@@ -682,10 +781,9 @@ impl<S: Source> Engine<S> {
         let mut sum: [[Sum; CHUNK]; 2] = [[[0.0; 4]; CHUNK]; 2];
         let mut others = [0.0; CHUNK];
         for key in 0..KEYS {
-            let k = &self.keys[key];
-            let drive = if k.lift <= 0.0 || !driven {
+            let drive = if self.key_lift[key] <= 0.0 || !driven {
                 None
-            } else if k.active {
+            } else if key_active[key] {
                 for i in 0..n {
                     others[i] = bridge[i] - self.own[key][i];
                 }

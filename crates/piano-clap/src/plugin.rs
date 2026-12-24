@@ -3,7 +3,7 @@
 use crate::choice::{Choice, Chosen, Item, MODEL_PICKER};
 use crate::denormals::Ftz;
 use crate::{model, params};
-use oscairn_piano_core::{AnySource, Engine, Prepared, FIRST_KEY, KEYS};
+use oscairn_piano_core::{AnySource, Engine, Prepared, FIRST_KEY, KEYS, MAX_POLYPHONY};
 use oscairn_plugin::clap_sys::events::CLAP_NOTE_EXPRESSION_VOLUME;
 use oscairn_plugin::{Asset, AudioPort, Block, Descriptor, Event, Host, Memory, Note, NotePort, Param, Params, Plugin, Status, VoiceContext, VoiceNote};
 use serde_json::{json, Value};
@@ -20,8 +20,8 @@ pub struct Piano {
     choice: Arc<Choice>,
     /// While active.
     engine: Option<Box<Engine<AnySource>>>,
-    /// The host's note of each sounding key.
-    notes: [Option<Note>; KEYS],
+    /// The host's note of each sounding voice slot.
+    notes: [Option<Note>; MAX_POLYPHONY],
 }
 
 /// The key a note plays, if the piano has it.
@@ -37,9 +37,9 @@ fn matches(sounding: &Note, asked: &Note) -> bool {
 }
 
 impl Piano {
-    /// The keys whose sounding notes an address names.
-    fn named(notes: &[Option<Note>; KEYS], asked: Note) -> impl Iterator<Item = usize> + '_ {
-        notes.iter().enumerate().filter(move |(_, n)| n.is_some_and(|n| matches(&n, &asked))).map(|(k, _)| k)
+    /// The voice slots whose sounding notes an address names.
+    fn named(notes: &[Option<Note>; MAX_POLYPHONY], asked: Note) -> impl Iterator<Item = usize> + '_ {
+        notes.iter().enumerate().filter(move |(_, n)| n.is_some_and(|n| matches(&n, &asked))).map(|(slot, _)| slot)
     }
     fn controller(engine: &mut Engine<AnySource>, number: u8, value: u8, p: &oscairn_piano_core::Params) {
         let position = f32::from(value) / 127.0;
@@ -78,10 +78,10 @@ impl Plugin for Piano {
     const HONORS_VOLUME: bool = true;
 
     fn new(host: Host) -> Piano {
-        Piano { host, choice: Choice::current(), engine: None, notes: [None; KEYS] }
+        Piano { host, choice: Choice::current(), engine: None, notes: [None; MAX_POLYPHONY] }
     }
     fn activate(&mut self, rate: f64, _max_frames: u32) {
-        self.notes = [None; KEYS];
+        self.notes = [None; MAX_POLYPHONY];
         self.engine = Some(Box::new(Engine::new(self.choice.activate(rate))));
     }
     fn deactivate(&mut self) {
@@ -89,7 +89,7 @@ impl Plugin for Piano {
         self.choice.deactivate();
     }
     fn reset(&mut self) {
-        self.notes = [None; KEYS];
+        self.notes = [None; MAX_POLYPHONY];
         if let Some(engine) = &mut self.engine {
             engine.reset();
         }
@@ -103,19 +103,20 @@ impl Plugin for Piano {
                     block.note_end(note, 0);
                     return;
                 };
-                // The strings are the same: the note that had them ends as this one begins.
-                if let Some(before) = self.notes[key].replace(note) {
-                    block.note_end(before, 0);
+                let slot = engine.strike(key, velocity as f32, &params::read(block.params()));
+                if slot < MAX_POLYPHONY {
+                    if let Some(before) = self.notes[slot].replace(note) {
+                        block.note_end(before, 0);
+                    }
                 }
-                engine.strike(key, velocity as f32, &params::read(block.params()));
             }
             Event::NoteOff { note, .. } => {
                 let p = params::read(block.params());
-                Self::named(&self.notes, note).for_each(|key| engine.release(key, &p));
+                Self::named(&self.notes, note).for_each(|slot| engine.release_voice(slot, &p));
             }
-            Event::Choke(note) => Self::named(&self.notes, note).for_each(|key| engine.choke(key)),
+            Event::Choke(note) => Self::named(&self.notes, note).for_each(|slot| engine.choke_voice(slot)),
             Event::Expression { note, kind: CLAP_NOTE_EXPRESSION_VOLUME, value } => {
-                Self::named(&self.notes, note).for_each(|key| engine.set_volume(key, value as f32));
+                Self::named(&self.notes, note).for_each(|slot| engine.set_voice_volume(slot, value as f32));
             }
             Event::Midi { data: [status, number, value], .. } if status & 0xf0 == 0xb0 => {
                 Self::controller(engine, number, value, &params::read(block.params()));
@@ -133,9 +134,9 @@ impl Plugin for Piano {
             }
         }
         let p = params::read(block.params());
-        let mut ended = [None; KEYS];
+        let mut ended = [None; MAX_POLYPHONY];
         if let Some([left, right]) = block.outputs::<2>(0) {
-            engine.render(&p, left, right, |key, at| ended[key] = Some(at as u32));
+            engine.render(&p, left, right, |slot, at| ended[slot] = Some(at as u32));
         }
         for (note, at) in self.notes.iter_mut().zip(ended) {
             if let (Some(at), Some(note)) = (at, at.and_then(|_| note.take())) {
@@ -194,7 +195,7 @@ impl Plugin for Piano {
 
     fn set_voice_limits(&mut self, limit: u32, _contexts: &[VoiceContext]) {
         if let Some(engine) = &mut self.engine {
-            engine.set_limit(if limit == 0 { KEYS } else { limit as usize });
+            engine.set_limit(if limit == 0 { MAX_POLYPHONY } else { limit as usize });
         }
     }
     fn active_voices(&self) -> (u32, f64) {

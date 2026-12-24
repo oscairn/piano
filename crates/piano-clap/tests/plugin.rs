@@ -517,3 +517,57 @@ fn sampled_and_hybrid_models_load_play_and_report_assets_and_memory() {
         assert_eq!(r.chosen(), None);
     }
 }
+
+#[test]
+fn polyphony_256_voices_memory_and_voice_budget() {
+    let folder = Folder::new("polyphony-256");
+    let sine: Vec<i16> = (0..16_384)
+        .map(|i| {
+            let t = i as f64 / 48_000.0;
+            (0.6 * (std::f64::consts::TAU * 440.0 * t).sin() * 28_000.0) as i16
+        })
+        .collect();
+    let ids = write_synthetic_pack(&folder.0.join("piano.osp"), &[sine.clone(), sine]);
+    let _wf_id = write_synthetic_waveform(&folder.0.join("notes.owf"), &ids);
+    let doc_path = folder.0.join("sampled.json");
+    let model_id = "com.example.poly256";
+    let text = format!(
+        r#"{{"format": "{}", "version": 1, "info": {{"id": "{model_id}", "name": "poly256"}}, "source": "sampled", "notes": {{"waveform": "notes.owf"}}}}"#,
+        model::FORMAT
+    );
+    std::fs::write(&doc_path, text).unwrap();
+    let it = item(model_id, &"c".repeat(64), &doc_path);
+
+    let mut r = Rig::new();
+    r.choose(MODEL_PICKER, model::FORMAT, Some(&it)).unwrap();
+    // Hold sustain pedal and strike 260 notes across the 88 keys with zero audio-thread allocations.
+    r.block(&[Send::Midi { time: 0, data: [0xb0, 64, 127] }]);
+    let events: Vec<Send> = (0..260).map(|i| on(1000 + i, 21 + (i % 88) as i16, 0.75)).collect();
+    let (peak, sleeps, _) = r.block(&events);
+    assert!(peak > 0.01 && !sleeps);
+    r.blocks(6);
+
+    // SAFETY: live plugin and valid extension tables.
+    unsafe {
+        let m = r.h.extension::<sys::oscairn_plugin_memory>(sys::OSCAIRN_EXT_MEMORY).unwrap();
+        let mut info = sys::oscairn_memory_t::default();
+        assert!(m.estimate.unwrap()(r.h.plugin(), 48_000.0, 128, &mut info));
+        assert!(info.context_bytes > 0 && info.asset_bytes > 0);
+
+        let vb = r.h.extension::<sys::oscairn_plugin_voice_budget>(sys::OSCAIRN_EXT_VOICE_BUDGET).unwrap();
+        let mut cost = -1.0;
+        assert_eq!(vb.active_voices.unwrap()(r.h.plugin(), &mut cost), 256);
+        let mut reported = [sys::oscairn_voice_budget_note::default(); 256];
+        assert_eq!(vb.notes.unwrap()(r.h.plugin(), reported.as_mut_ptr(), 256), 256);
+
+        // Host voice-budget cap brings 256 voices down cleanly (e.g. FANTOM-0 CPU budget).
+        vb.set_limits.unwrap()(r.h.plugin(), 32, std::ptr::null(), 0);
+    }
+    r.blocks(8);
+    // SAFETY: live plugin and valid extension table.
+    unsafe {
+        let vb = r.h.extension::<sys::oscairn_plugin_voice_budget>(sys::OSCAIRN_EXT_VOICE_BUDGET).unwrap();
+        let mut cost = -1.0;
+        assert_eq!(vb.active_voices.unwrap()(r.h.plugin(), &mut cost), 32);
+    }
+}

@@ -27,5 +27,8 @@ pub use strings::{Modeled, StringTables};
 /// The keys of the piano, A0 to C8, and the MIDI number of the first.
 pub const KEYS: usize = 88;
 pub const FIRST_KEY: u8 = 21;
+/// The most simultaneous voices across all keys (modeled uses one physical string set per key;
+/// sampled and hybrid models allocate up to this many overlapping voices).
+pub const MAX_POLYPHONY: usize = 256;
 /// The longest run computed at once: pedals, dampers and parameters move at least this often.
 pub const CHUNK: usize = 64;
