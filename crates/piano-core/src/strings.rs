@@ -6,7 +6,7 @@
 //! excites higher partials: velocity changes the tone with no layers and no filter. While they touch, each sample's
 //! force is solved together with the motion it causes, so the pair stays stable however stiff the felt is.
 
-use crate::math::{cos, exp, powf, sin, sqrt, sqrtf};
+use crate::math::{cos, exp, madd, powf, sin, sqrt, sqrtf};
 use crate::model::{Model, PARTIALS};
 use crate::modes::{fold, retune, Lane, State, Sum, Turn, LANES};
 use crate::source::{Source, Strike};
@@ -398,7 +398,7 @@ impl Voice {
             for &g in &groups[..len] {
                 self.state[g].step(&turn[g]);
                 for i in 0..LANES {
-                    at[i] += self.reach[g][i] * self.state[g].w[i];
+                    at[i] = madd(self.reach[g][i], self.state[g].w[i], at[i]);
                 }
             }
             let at = (at[0] + at[4]) + (at[1] + at[5]) + (at[2] + at[6]) + (at[3] + at[7]);
@@ -410,8 +410,8 @@ impl Voice {
             for &g in &groups[..len] {
                 let s = &mut self.state[g];
                 for i in 0..LANES {
-                    s.v[i] += self.push_v[g][i] * force;
-                    s.w[i] += self.push_w[g][i] * force;
+                    s.v[i] = madd(self.push_v[g][i], force, s.v[i]);
+                    s.w[i] = madd(self.push_w[g][i], force, s.w[i]);
                 }
                 for i in 0..4 {
                     out[i] += s.w[i] + s.w[i + 4];
