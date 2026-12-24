@@ -865,6 +865,9 @@ impl<S: Source> Engine<S> {
             self.enter = false;
             self.random = SEED;
             self.eq.clear();
+            self.open_odd = false;
+            self.bridge_carry = 0.0;
+            self.open_carry = [0.0; KEYS];
             self.open_last = [0.0; 2];
         }
     }
