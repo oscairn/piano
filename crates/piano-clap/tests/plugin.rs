@@ -571,3 +571,57 @@ fn polyphony_256_voices_memory_and_voice_budget() {
         assert_eq!(vb.active_voices.unwrap()(r.h.plugin(), &mut cost), 32);
     }
 }
+
+/// Every saved test state under `tests/states/<version>/*.state` opens cleanly, round-trips through
+/// `state.save`, and renders finite, non-silent audio. The packages repository's `state-check` uses
+/// these same files against published builds.
+#[test]
+fn saved_test_states_open_and_sound() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/states");
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(&dir).expect("tests/states directory") {
+        let vdir = entry.unwrap().path();
+        if !vdir.is_dir() {
+            continue;
+        }
+        let mut files: Vec<PathBuf> =
+            std::fs::read_dir(&vdir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().and_then(|s| s.to_str()) == Some("state")).collect();
+        files.sort();
+        for file in files {
+            let bytes = std::fs::read(&file).unwrap();
+            let mut r = Rig::new();
+            assert!(r.h.load(&bytes), "failed to load {}", file.display());
+            let again = r.h.save().unwrap();
+            let mut r2 = Rig::new();
+            assert!(r2.h.load(&again), "failed to reload saved state for {}", file.display());
+            assert_eq!(r2.h.save().unwrap(), again, "re-saved round-trip mismatch for {}", file.display());
+            let (peak1, _, _) = r.block(&[on(1, 60, 0.8)]);
+            let (peak2, _, _) = r2.block(&[on(1, 60, 0.8)]);
+            assert!(peak1 > 0.001, "silent audio for {} (peak={peak1})", file.display());
+            assert_eq!(peak1, peak2, "audio diverged after re-save for {}", file.display());
+            count += 1;
+        }
+    }
+    assert!(count >= 3, "expected at least 3 saved test states, found {count}");
+}
+
+#[test]
+#[ignore = "regenerates tests/states/0.1.0/*.state"]
+fn generate_0_1_0_states() {
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/states/0.1.0");
+    std::fs::create_dir_all(&out).unwrap();
+    let param = |pid, value| Send::Param { time: 0, id: pid, value };
+    let cases: &[(&str, &[Send])] = &[
+        ("default-oscairn.state", &[]),
+        ("bright-concert.state", &[param(id::HARDNESS, 0.78), param(id::TONE, 0.65), param(id::RESONANCE, 0.7), param(id::WIDTH, 0.85)]),
+        ("soft-intimate.state", &[param(id::HARDNESS, 0.25), param(id::TONE, 0.3), param(id::DECAY, 0.6), param(id::BOARD, 0.65)]),
+    ];
+    for (name, events) in cases {
+        let mut r = Rig::new();
+        if !events.is_empty() {
+            r.block(events);
+        }
+        let bytes = r.h.save().unwrap();
+        std::fs::write(out.join(name), bytes).unwrap();
+    }
+}
