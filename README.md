@@ -1,7 +1,8 @@
 # Oscairn Piano (`org.oscairn.piano`)
 
 An acoustic piano for the [Oscairn](https://oscairn.org) synth platform: a CLAP instrument, written in Rust, whose
-hammers, strings, dampers and soundboard are computed. It has no samples and needs no download.
+hammers, strings, dampers and soundboard are computed. The built-in piano has no samples and needs no download; other
+models may play recordings.
 
 This is the first milestone of [oscairn/piano#1](https://github.com/oscairn/piano/issues/1). Electric pianos live in
 [oscairn/ep](https://github.com/oscairn/ep).
@@ -14,19 +15,21 @@ This is the first milestone of [oscairn/piano#1](https://github.com/oscairn/pian
   that beat and give a second, slower decay.
 - **Open strings and soundboard.** Strings without their dampers ring with what is played, for held keys and with the
   pedal down. The stereo soundboard has 96 resonances.
+- **Phantom partials.** A loud bass string is stretched by its own swing and sounds sums and differences of its
+  partials, after Bank and Sujbert (2005): quadratic, so soft notes stay clean.
+- **Duplex scale.** The undamped lengths beyond the bridge, one resonance for each of the top 40 keys.
+- **Lid and microphones.** The lid from closed to full stick, and four places to listen from: player, close, stage, room.
 - **Pedals.** Sustain with half-pedaling and catching a dying note, sostenuto, and a continuous soft pedal; the noise of
   dampers and pedal.
 - **Models.** The built-in one is **Oscairn**; others are library items chosen in a picker
-  ([docs/models.md](docs/models.md)).
-- **24 parameters** ([docs/parameters.md](docs/parameters.md)), a layout of six pages, saved state, and an init library.
+  ([docs/models.md](docs/models.md)). A model is modeled, sampled (`.owf`/`.osp` recordings with modeled dampers and
+  pedals) or hybrid (recordings with modeled open strings and soundboard as well).
+- **26 parameters** ([docs/parameters.md](docs/parameters.md)), a layout of six pages, saved state, and an init library.
 
 It reports no latency and allocates nothing while it plays.
 
 ## Not yet
 
-- Hybrid and sampled models: `Source` in `crates/piano-core/src/source.rs` is where they attach. A model that names one
-  is refused for now.
-- Lid positions and duplex strings.
 - A release workflow.
 - A measurement on the FANTOM-0: [docs/performance.md](docs/performance.md) has counted instructions only.
 - Voicing by ear: the built-in model was tuned with the numbers `examples/survey.rs` prints.

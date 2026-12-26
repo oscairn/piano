@@ -32,6 +32,13 @@ const HAMMER_GONE: f32 = -5.0e-4;
 const HAMMER_TIME: f32 = 0.03;
 /// Newtons at the bridge to full scale.
 const OUTPUT: f64 = 1.0 / 140.0;
+/// The first mode of a string's vibration along its length, times its fundamental: 4700 cents above it, within the
+/// 4200 to 5200 of Conklin's bass strings. It has its place whatever the string is tuned to.
+const LENGTHWISE: f64 = 15.1;
+/// Seconds in which those modes fall by 60 dB, how loud they are, and the keys between which they fade out.
+const LENGTHWISE_DECAY: f64 = 0.15;
+const PHANTOM: f64 = 0.18;
+const PHANTOM_KEYS: (f32, f32) = (45.0, 60.0);
 
 #[derive(Clone, Copy, Default)]
 struct Partial {
@@ -59,6 +66,7 @@ struct KeyTable {
     stiffness: f32,
     exponent: f32,
     mass: f32,
+    phantom: Phantom,
 }
 
 /// Every key's strings and hammer at one sample rate.
@@ -101,7 +109,8 @@ impl StringTables {
                 let midi = f32::from(FIRST_KEY) + key as f32;
                 let mass = model.strings.mass.ratio(midi);
                 let impedance = 2.0 * partial_hz(model, key, 1) * mass;
-                let level = exp(model.level.linear(midi) * LN_10 / 20.0) * OUTPUT * impedance;
+                let even = exp(model.level.linear(midi) * LN_10 / 20.0);
+                let level = even * OUTPUT * impedance;
                 let mut partials = [Partial::default(); PARTIALS];
                 let mut len = 0;
                 for (i, p) in partials.iter_mut().enumerate().take(model.strings.partials) {
@@ -132,10 +141,72 @@ impl StringTables {
                     stiffness: model.hammer.stiffness.ratio(midi) as f32,
                     exponent: model.hammer.exponent.linear(midi) as f32,
                     mass: model.hammer.mass.ratio(midi) as f32,
+                    phantom: Phantom::new(midi, LENGTHWISE * partial_hz(model, key, 1), even, rate),
                 }
             })
             .collect();
         StringTables { keys: keys.into_boxed_slice(), loss: model.hammer.loss, memory: (1.0 - exp(-dt / FELT_MEMORY)) as f32, dt: dt as f32 }
+    }
+}
+
+/// The bass string's vibration along its length (Bank and Sujbert 2005). A string that swings is stretched by the
+/// square of its slope, which drives its lengthwise modes: at the bridge that gives the partials' sums and differences,
+/// `2 f1`, `f1 + f2`, `f2 - f1` and so on, strongest near those modes. Twice the swing gives four times as much, so a
+/// soft note has next to none. It takes nothing back from the string.
+/// shortcut: every lengthwise mode is driven by the slope at the bridge, not by its own pairs of partials; drive each by
+/// its pairs if the bass is to be matched to one instrument.
+#[derive(Clone, Copy, Default)]
+struct Phantom {
+    turn: Turn,
+    /// All 0 where a string has none.
+    push: Lane,
+    state: State,
+    /// The last sample's square.
+    before: f32,
+}
+
+impl Phantom {
+    /// `even` is the model's level for the key: it makes a note louder, not its string's swing wider.
+    fn new(midi: f32, hz: f64, even: f64, rate: f64) -> Phantom {
+        let mut p = Phantom::default();
+        let (full, none) = PHANTOM_KEYS;
+        let bass = f64::from(((none - midi) / (none - full)).clamp(0.0, 1.0));
+        let radius = exp(-3.0 * LN_10 / (LENGTHWISE_DECAY * rate));
+        for i in 0..LANES {
+            let hz = hz * (i + 1) as f64;
+            if hz > 0.42 * rate {
+                break;
+            }
+            let angle = TAU * hz / rate;
+            p.turn.c[i] = (radius * cos(angle)) as f32;
+            p.turn.s[i] = (radius * sin(angle)) as f32;
+            p.push[i] = (PHANTOM * bass * radiation(hz) / even) as f32;
+        }
+        p
+    }
+
+    /// Adds what the string's own sound, `string`, gives rise to. False once at rest.
+    fn answer(&mut self, damping: f32, string: &[Sum], out: &mut [f32]) -> bool {
+        if self.push[0] == 0.0 {
+            return false;
+        }
+        let mut drive = [0.0; CHUNK];
+        for (d, s) in drive.iter_mut().zip(string) {
+            // By its change: the steady part of the stretch is not heard.
+            let x = fold(s);
+            *d = x * x - self.before;
+            self.before = x * x;
+        }
+        let mut sum = [[0.0; 4]; CHUNK];
+        self.state.answer(&self.turn, damping, &self.push, &drive[..out.len()], &mut sum);
+        for (out, s) in out.iter_mut().zip(&sum) {
+            *out += fold(s);
+        }
+        let sounds = self.state.peak() >= REST;
+        if !sounds {
+            self.state = State::default();
+        }
+        sounds
     }
 }
 
@@ -200,6 +271,7 @@ struct Voice {
     /// The groups that sound, a bit each.
     live: u16,
     felt: Felt,
+    phantom: Phantom,
 }
 
 const REST_VOICE: Voice = Voice {
@@ -223,6 +295,7 @@ const REST_VOICE: Voice = Voice {
         give: 1.0,
         left: 0.0,
     },
+    phantom: Phantom { turn: Turn { c: [0.0; LANES], s: [0.0; LANES] }, push: [0.0; LANES], state: State { v: [0.0; LANES], w: [0.0; LANES] }, before: 0.0 },
 };
 
 /// Hammer and strings, computed.
@@ -254,6 +327,8 @@ impl Voice {
         let (mut before, mut now) = (0.0, crate::math::sinf(PI as f32 * point));
         let mut give = 0.0;
         self.live = 0;
+        // What sounds goes on, as the string's own modes do.
+        self.phantom = Phantom { state: self.phantom.state, before: self.phantom.before, ..table.phantom };
         for (n, p) in table.partials[..table.len].iter().enumerate() {
             let shape = now * p.width;
             (before, now) = (now, turn * now - before);
@@ -371,7 +446,8 @@ impl Modeled {
         for (out, s) in out.iter_mut().zip(sum.iter()) {
             *out += fold(s);
         }
-        voice.felt.active || voice.live != 0
+        let phantom = voice.phantom.answer(damping, sum, out);
+        voice.felt.active || voice.live != 0 || phantom
     }
 }
 
@@ -392,7 +468,8 @@ impl Source for Modeled {
 
     fn scale(&mut self, slot: usize, gain: f32) {
         let Some(voice) = self.voices.get_mut(slot) else { return };
-        for s in &mut voice.state {
+        voice.phantom.before *= gain * gain;
+        for s in voice.state.iter_mut().chain([&mut voice.phantom.state]) {
             for x in s.v.iter_mut().chain(&mut s.w) {
                 *x *= gain;
             }
@@ -482,6 +559,79 @@ mod tests {
             assert!(size(n) < 1.0e-3 * size(1), "partial {n}: {} against {}", size(n), size(1));
         }
         assert!(size(7) > 1.0e-2 * size(1));
+    }
+
+    fn rms(x: &[f32]) -> f64 {
+        (x.iter().map(|x| f64::from(*x) * f64::from(*x)).sum::<f64>() / x.len() as f64).sqrt()
+    }
+
+    #[test]
+    fn a_stretched_string_sounds_the_sums_and_differences_of_its_partials() {
+        let play = |size: f64| {
+            let mut phantom = Phantom::new(33.0, 830.0, 1.0, RATE);
+            let mut out = vec![0.0; 48_000];
+            for (at, out) in out.chunks_mut(CHUNK).enumerate() {
+                let mut string = [[0.0; 4]; CHUNK];
+                for (i, s) in string.iter_mut().enumerate() {
+                    let t = TAU * (at * CHUNK + i) as f64 / RATE;
+                    s[0] = (size * (200.0 * t).sin()) as f32;
+                    s[1] = (size * (270.0 * t).sin()) as f32;
+                }
+                phantom.answer(1.0, &string, out);
+            }
+            out.split_off(24_000)
+        };
+        let tone = |x: &[f32], hz: f64| {
+            let (c, s) = x.iter().enumerate().fold((0.0, 0.0), |(c, s), (i, x)| {
+                let at = TAU * hz * i as f64 / RATE;
+                (c + f64::from(*x) * at.cos(), s + f64::from(*x) * at.sin())
+            });
+            2.0 * c.hypot(s) / x.len() as f64
+        };
+        let (soft, loud) = (play(0.05), play(0.1));
+        for hz in [400.0, 470.0, 540.0, 70.0] {
+            assert!(tone(&loud, hz) > 1.0e-5, "{hz} Hz: {}", tone(&loud, hz));
+            assert!((tone(&loud, hz) / tone(&soft, hz) - 4.0).abs() < 0.01, "{hz} Hz is not quadratic");
+        }
+        for hz in [200.0, 270.0] {
+            assert!(tone(&loud, hz) < 0.01 * tone(&loud, 470.0), "{hz} Hz is the string's own");
+        }
+    }
+
+    #[test]
+    fn phantom_partials_bloom_in_loud_bass_and_nowhere_else() {
+        let model = Model::oscairn();
+        let (tables, mut plain) = (StringTables::new(&model, RATE), StringTables::new(&model, RATE));
+        for key in plain.keys.iter_mut() {
+            key.phantom = Phantom::default();
+        }
+        // The string's sound, and what its stretching adds.
+        let play = |key: usize, speed: f32| {
+            let render = |tables: &StringTables| {
+                let mut source = Modeled::new();
+                source.strike(key, key, tables, &blow(speed, 1.0, 1.0));
+                let mut out = vec![0.0; 9600];
+                for out in out.chunks_mut(CHUNK) {
+                    source.render(key, key, tables, 1.0, out, &mut [0.0; CHUNK]);
+                }
+                out
+            };
+            let (with, without) = (render(&tables), render(&plain));
+            let added: Vec<f32> = with.iter().zip(&without).map(|(a, b)| a - b).collect();
+            (rms(&without), rms(&added))
+        };
+        for key in [3, 12, 24] {
+            let ((soft, soft_added), (mid, mid_added), (loud, loud_added)) = (play(key, 0.35), play(key, 1.4), play(key, 5.5));
+            assert!(soft_added < 0.005 * soft, "key {key}: soft notes are not clean");
+            assert!(loud_added > 0.05 * loud && loud_added < 0.5 * loud, "key {key}: {loud_added} of {loud}");
+            // A louder blow is brighter too, so the growth is a little over the square.
+            for order in [(mid_added / soft_added).ln() / (mid / soft).ln(), (loud_added / mid_added).ln() / (loud / mid).ln()] {
+                assert!((1.8..3.0).contains(&order), "key {key}: grows by the power {order}");
+            }
+        }
+        for key in [39, 60, 87] {
+            assert_eq!(play(key, 5.5).1, 0.0, "key {key}");
+        }
     }
 
     #[test]

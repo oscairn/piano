@@ -591,6 +591,13 @@ fn saved_test_states_open_and_sound() {
             let bytes = std::fs::read(&file).unwrap();
             let mut r = Rig::new();
             assert!(r.h.load(&bytes), "failed to load {}", file.display());
+            // What the state holds is kept, and what it does not know of is at its default.
+            let saved = oscairn_plugin::read_state(&bytes).unwrap().unwrap().values;
+            assert_eq!(saved.len(), 24, "{} is not from before Lid and Mic Position", file.display());
+            for p in PARAMS {
+                let expected = saved.iter().find(|(id, _)| *id == p.id).map_or(p.default, |(_, value)| *value);
+                assert_eq!(r.value(p.id), expected, "{} in {}", p.name, file.display());
+            }
             let again = r.h.save().unwrap();
             let mut r2 = Rig::new();
             assert!(r2.h.load(&again), "failed to reload saved state for {}", file.display());
@@ -602,7 +609,7 @@ fn saved_test_states_open_and_sound() {
             count += 1;
         }
     }
-    assert!(count >= 3, "expected at least 3 saved test states, found {count}");
+    assert!(count >= 6, "expected at least 6 saved test states, found {count}");
 }
 
 #[test]

@@ -20,7 +20,7 @@ sounding string keeps what it was struck with, except that Tuning Stretch and Fi
 | 8 | Unison Detune | Strings | 0.00 % | 400.00 % | 100.00 % | How far the strings of a unison are apart: the beating and the length of the late decay |
 | 9 | String Decay | Strings | 25.00 % | 400.00 % | 100.00 % | How long strings ring |
 | 10 | Tuning Stretch | Strings | 0.00 % | 200.00 % | 100.00 % | How much of the model's stretched tuning is used; 0 % is equal temperament |
-| 11 | String Resonance | Strings | -60.00 dB | 12.00 dB | 0.00 dB | How much open strings ring with the notes played |
+| 11 | String Resonance | Strings | -60.00 dB | 12.00 dB | 0.00 dB | How much open strings and the duplex scale ring with the notes played |
 | 12 | Soundboard | Soundboard | -60.00 dB | 12.00 dB | 0.00 dB | The soundboard's resonances against the strings' direct sound |
 | 13 | Board Decay | Soundboard | 25.00 % | 400.00 % | 100.00 % | How long the soundboard rings |
 | 14 | Stereo Width | Soundboard | 0.00 % | 200.00 % | 100.00 % | 0 % is mono |
@@ -34,6 +34,12 @@ sounding string keeps what it was struck with, except that Tuning Stretch and Fi
 | 22 | Mid | Tone | -12.00 dB | 12.00 dB | 0.00 dB | A bell at Mid Frequency |
 | 23 | Mid Frequency | Tone | 200.00 Hz | 4000.00 Hz | 1000.00 Hz | Mid's center |
 | 24 | High | Tone | -12.00 dB | 12.00 dB | 0.00 dB | A shelf at 3.5 kHz |
+| 25 | Lid | Soundboard | 0.00 % | 100.00 % | 100.00 % | 100 % is the full stick, 50 % the half stick, 0 % closed: up to 8 dB less from the shelf at 3.5 kHz, and the soundboard's high resonances softer, its low ones fuller |
+| 26 | Mic Position | Soundboard | Player | Room | Player | Where the piano is heard from: Player, Close, Stage or Room. Changes the balance of strings, soundboard and highs, the width, and how long the soundboard is heard to ring |
+
+Lid and Mic Position change only what is heard, never how a string rings. A sampled model has no soundboard to weigh, so
+there they are the high shelf and the width alone. At their defaults they change nothing, and a sound saved before they
+existed gets those.
 
 ## Pedals and other controllers
 
