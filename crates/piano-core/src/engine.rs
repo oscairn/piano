@@ -4,7 +4,7 @@
 
 use crate::eq::{Eq, Settings};
 use crate::math::{cos, exp, exp2f, gain, ln, powf, sin};
-use crate::model::{Damper, Model, BOARD_MODES};
+use crate::model::{Damper, MicWeight, Model, BOARD_MODES, MICS};
 use crate::modes::{fold, largest, retune, Lane, State, Sum, Turn, LANES};
 use crate::sampled::{AnySource, AnyTables, SampleBank, SampleTables, Sampled, SourceKind};
 use crate::source::{Source, Strike};
@@ -13,18 +13,20 @@ use crate::{CHUNK, FIRST_KEY, KEYS, MAX_POLYPHONY};
 use alloc::boxed::Box;
 use alloc::vec;
 use core::f64::consts::{LN_10, TAU};
+use core::ops::Range;
 
 /// The open strings: eight modes a key, sixteen below the first key that has only eight. They run at half the rate: a
 /// string only ever sounds as the other strings move it, quietly, so it needs none of the highest partials.
-const LONG_KEYS: usize = 24;
+const LONG_KEYS: usize = 33;
 const OPEN_GROUPS: usize = KEYS + LONG_KEYS;
 const BOARD_GROUPS: usize = BOARD_MODES / LANES;
+/// Where the open strings are heard to the right of the middle: C#4 and up.
+const MIDDLE: usize = 49;
 /// How strongly the bridge moves another key's strings, a second.
 const BRIDGE: f64 = 0.55;
-/// The duplex scale: the lengths beyond the bridge of the keys from here up, one mode each, tuned to a partial
+/// The duplex scale: the lengths beyond the bridge of the model's keys that have them, one mode each, tuned to a partial
 /// of the key's own: the fourth, then the third and the second as the strings get shorter. No damper reaches them.
-const DUPLEX_FROM: usize = KEYS - 40;
-const DUPLEX_GROUPS: usize = (KEYS - DUPLEX_FROM) / LANES;
+const DUPLEX_GROUPS: usize = KEYS.div_ceil(LANES);
 const DUPLEX_DECAY: f64 = 1.2;
 /// How strongly the bridge moves them, a second.
 const DUPLEX: f64 = 4.5;
@@ -53,22 +55,20 @@ const LID_LOW: f32 = 1.5;
 const LID_HIGH: f32 = -6.0;
 const LID_SHELF: f32 = -8.0;
 
-/// A place to listen from, against the player's: dB for the board's lowest and highest resonances, the strings' direct
-/// sound and the high shelf; the stereo width; and how much longer the board is heard to ring, which is the room.
+/// A place to listen from, against the player's: dB for the strings' direct sound and the high shelf; the stereo width;
+/// and how much longer the board is heard to ring, which is the room. The model has the board's own weights.
 struct Mic {
-    low: f32,
-    high: f32,
     direct: f32,
     shelf: f32,
     width: f32,
     tail: f32,
 }
 /// Player, close, stage, room. Chosen values, not measured ones.
-const MICS: [Mic; 4] = [
-    Mic { low: 0.0, high: 0.0, direct: 0.0, shelf: 0.0, width: 1.0, tail: 1.0 },
-    Mic { low: -3.0, high: 2.0, direct: 1.0, shelf: 2.0, width: 1.25, tail: 0.8 },
-    Mic { low: 1.5, high: 0.0, direct: -3.0, shelf: -2.0, width: 0.7, tail: 1.5 },
-    Mic { low: 4.0, high: 1.0, direct: -8.0, shelf: -5.0, width: 0.5, tail: 2.5 },
+const PLACES: [Mic; MICS] = [
+    Mic { direct: 0.0, shelf: 0.0, width: 1.0, tail: 1.0 },
+    Mic { direct: 1.0, shelf: 2.0, width: 1.25, tail: 0.8 },
+    Mic { direct: -3.0, shelf: -2.0, width: 0.7, tail: 1.5 },
+    Mic { direct: -8.0, shelf: -5.0, width: 0.5, tail: 2.5 },
 ];
 
 /// The parameters, as a player sees them. Ratios are 1 at the model's own value, decibels 0; -60 dB is off.
@@ -171,7 +171,16 @@ pub struct Prepared<S: Source> {
     /// What a damper that lies on the strings takes off a sample.
     damping: [f32; KEYS],
     damper: Damper,
+    /// The keys the model has.
+    keys: Range<usize>,
+    /// Those with a duplex string, and the groups they fill.
+    duplex_keys: Range<usize>,
+    mics: [MicWeight; MICS],
     knock: f32,
+    /// The key bottom's resonance: its turn, and its peak at the fastest blow.
+    thump: (f32, f32, f32),
+    /// Recorded onsets without their partials, over the modeled strings.
+    onset: Option<SampleTables>,
     rate: f32,
     /// Whether sympathetic open-string resonance runs (`true` for modeled and hybrid, `false` for sampled).
     sympathetic: bool,
@@ -190,7 +199,7 @@ fn pairs(x: &[f32], carry: f32, first: usize, to: &mut [f32]) {
 
 /// The open-string groups of a key.
 #[inline]
-fn open_groups(key: usize) -> core::ops::Range<usize> {
+fn open_groups(key: usize) -> Range<usize> {
     if key < LONG_KEYS {
         2 * key..2 * key + 2
     } else {
@@ -200,15 +209,18 @@ fn open_groups(key: usize) -> core::ops::Range<usize> {
 
 fn prepare_with<S: Source>(model: &Model, rate: f64, notes: S::Tables, sympathetic: bool, board_scale: f32) -> Box<Prepared<S>> {
     let dt = 1.0 / rate;
+    let keys = model.keys();
+    // What the pickups hear has not been through the board.
+    let board_scale = board_scale * (1.0 - model.pickup.map_or(0.0, |p| p.blend));
     let half = 2.0 * dt;
     let mut open = [Open::default(); OPEN_GROUPS];
     let mut stretch = [0.0; KEYS];
     let mut damping = [0.0; KEYS];
     for key in 0..KEYS {
         let midi = f32::from(FIRST_KEY) + key as f32;
-        stretch[key] = model.stretch.linear(midi) as f32;
+        stretch[key] = model.cents_of(key) as f32;
         damping[key] = (3.0 * LN_10 * dt / model.damper.time.ratio(midi)) as f32;
-        if sympathetic {
+        if sympathetic && keys.contains(&key) {
             for (g, group) in open_groups(key).enumerate() {
                 for i in 0..LANES {
                     let n = g * LANES + i + 1;
@@ -228,20 +240,23 @@ fn prepare_with<S: Source>(model: &Model, rate: f64, notes: S::Tables, sympathet
         }
     }
     let mut duplex = [Open::default(); DUPLEX_GROUPS];
-    if sympathetic {
-        for key in DUPLEX_FROM..KEYS {
-            let partial = [4, 3, 2][(key - DUPLEX_FROM) * 3 / (KEYS - DUPLEX_FROM)];
-            let hz = partial_hz(model, key, partial);
-            if hz > 0.42 * rate {
-                continue;
-            }
-            let (d, i) = (&mut duplex[(key - DUPLEX_FROM) / LANES], (key - DUPLEX_FROM) % LANES);
-            let (angle, radius) = (TAU * hz * dt, exp(-3.0 * LN_10 * dt / DUPLEX_DECAY));
-            d.angle[i] = angle as f32;
-            d.turn.c[i] = (radius * cos(angle)) as f32;
-            d.turn.s[i] = (radius * sin(angle)) as f32;
-            d.push[i] = (DUPLEX * dt) as f32;
+    let (from, to) =
+        (usize::from(model.strings.duplex.from.max(FIRST_KEY) - FIRST_KEY), usize::from(model.strings.duplex.to.saturating_add(1).max(FIRST_KEY) - FIRST_KEY));
+    let (from, to) = (from.max(keys.start), to.min(keys.end));
+    let duplex_keys = if sympathetic && from < to { from..to } else { 0..0 };
+    let level = f64::from(gain(model.strings.duplex.level));
+    for key in duplex_keys.clone() {
+        let partial = [4, 3, 2][(key - from) * 3 / (to - from)];
+        let hz = partial_hz(model, key, partial);
+        if hz > 0.42 * rate {
+            continue;
         }
+        let (d, i) = (&mut duplex[(key - from) / LANES], (key - from) % LANES);
+        let (angle, radius) = (TAU * hz * dt, exp(-3.0 * LN_10 * dt / DUPLEX_DECAY));
+        d.angle[i] = angle as f32;
+        d.turn.c[i] = (radius * cos(angle)) as f32;
+        d.turn.s[i] = (radius * sin(angle)) as f32;
+        d.push[i] = (level * DUPLEX * dt) as f32;
     }
     let mut board = [BoardGroup::default(); BOARD_GROUPS];
     if board_scale > 0.0 {
@@ -262,6 +277,10 @@ fn prepare_with<S: Source>(model: &Model, rate: f64, notes: S::Tables, sympathet
             b.height[i] = (ln(f64::from(m.hz / lowest)) / span) as f32;
         }
     }
+    let thump = model.key_bottom.map_or((0.0, 0.0, 0.0), |k| {
+        let (angle, radius) = (TAU * f64::from(k.hz) * dt, exp(-3.0 * LN_10 * dt / f64::from(k.decay)));
+        ((radius * cos(angle)) as f32, (radius * sin(angle)) as f32, gain(k.level))
+    });
     Box::new(Prepared {
         notes,
         open,
@@ -270,7 +289,12 @@ fn prepare_with<S: Source>(model: &Model, rate: f64, notes: S::Tables, sympathet
         stretch,
         damping,
         damper: model.damper,
+        keys,
+        duplex_keys,
+        mics: model.board.mics,
         knock: gain(model.hammer.knock) * KNOCK,
+        thump,
+        onset: None,
         rate: rate as f32,
         sympathetic,
         board_scale,
@@ -287,10 +311,15 @@ pub fn prepare_sampled(model: &Model, bank: SampleBank, hybrid: bool, rate: f64)
     prepare_with(model, rate, SampleTables::new(model, bank, rate), hybrid, board_scale)
 }
 
-/// Prepares any model (`"modeled"`, `"hybrid"`, or `"sampled"`) for [`Engine<AnySource>`].
+/// Prepares any model (`"modeled"`, `"hybrid"` with notes or with onsets, or `"sampled"`) for [`Engine<AnySource>`].
 pub fn prepare_any(model: &Model, kind: SourceKind, bank: Option<SampleBank>, rate: f64) -> Box<Prepared<AnySource>> {
     match kind {
         SourceKind::Modeled => prepare_with(model, rate, AnyTables::Modeled(StringTables::new(model, rate)), true, BOARD),
+        SourceKind::Onset => {
+            let mut p = prepare_with(model, rate, AnyTables::Modeled(StringTables::new(model, rate)), true, BOARD);
+            p.onset = bank.map(|bank| SampleTables::new(model, bank, rate));
+            p
+        }
         SourceKind::Hybrid => {
             prepare_with(model, rate, AnyTables::Sampled(Box::new(SampleTables::new(model, bank.unwrap_or_default(), rate))), true, HYBRID_BOARD)
         }
@@ -356,8 +385,8 @@ pub struct Engine<S: Source = Modeled> {
     own: Box<[[f32; CHUNK]]>,
     open: [State; OPEN_GROUPS],
     open_turn: [Turn; OPEN_GROUPS],
-    /// A bit a group that sounds.
-    open_live: u128,
+    /// The groups that sound.
+    open_live: [bool; OPEN_GROUPS],
     duplex: [State; DUPLEX_GROUPS],
     duplex_turn: [Turn; DUPLEX_GROUPS],
     duplex_live: bool,
@@ -373,6 +402,11 @@ pub struct Engine<S: Source = Modeled> {
     board_live: bool,
     /// The strings' peak at the bridge in the last run.
     loud: f32,
+    /// The key bottom's resonance, as a mode: what a blow goes into, and what is heard.
+    thump: (f32, f32),
+    /// Two slots a key for its onsets, taken in turn, so that a repeated key does not cut the last one short.
+    onset: Sampled,
+    onset_second: [bool; KEYS],
     eq: Eq,
     /// Pedal positions, 0 to 1.
     sustain: f32,
@@ -404,18 +438,18 @@ impl Prepared<AnySource> {
 
     /// Sample PCM buffer bytes held by this prepared model.
     pub fn sample_bytes(&self) -> u64 {
-        self.notes.sample_bytes()
+        self.notes.sample_bytes() + self.onset.as_ref().map_or(0, |t| t.bank.bytes())
     }
 }
 
 impl Engine<Modeled> {
     /// The memory [`Engine::new`] allocates, with the engine itself.
-    pub const BYTES: usize = size_of::<Self>() + MAX_POLYPHONY * size_of::<VoiceSlot>() + KEYS * CHUNK * size_of::<f32>() + Modeled::HEAP;
+    pub const BYTES: usize = size_of::<Self>() + MAX_POLYPHONY * size_of::<VoiceSlot>() + KEYS * CHUNK * size_of::<f32>() + Modeled::HEAP + Sampled::HEAP;
 }
 
 impl Engine<AnySource> {
     /// The memory [`Engine::new`] allocates, with the engine itself.
-    pub const BYTES: usize = size_of::<Self>() + MAX_POLYPHONY * size_of::<VoiceSlot>() + KEYS * CHUNK * size_of::<f32>() + AnySource::HEAP;
+    pub const BYTES: usize = size_of::<Self>() + MAX_POLYPHONY * size_of::<VoiceSlot>() + KEYS * CHUNK * size_of::<f32>() + AnySource::HEAP + Sampled::HEAP;
 }
 
 impl<S: Source> Engine<S> {
@@ -431,7 +465,7 @@ impl<S: Source> Engine<S> {
             own: vec![[0.0; CHUNK]; KEYS].into_boxed_slice(),
             open: [State::default(); OPEN_GROUPS],
             open_turn: [Turn::default(); OPEN_GROUPS],
-            open_live: 0,
+            open_live: [false; OPEN_GROUPS],
             duplex: [State::default(); DUPLEX_GROUPS],
             duplex_turn: [Turn::default(); DUPLEX_GROUPS],
             duplex_live: false,
@@ -443,6 +477,9 @@ impl<S: Source> Engine<S> {
             board: [State::default(); BOARD_GROUPS],
             board_live: false,
             loud: 0.0,
+            thump: (0.0, 0.0),
+            onset: Sampled::new(),
+            onset_second: [false; KEYS],
             eq: Eq::new(rate),
             sustain: 0.0,
             sostenuto: false,
@@ -467,7 +504,7 @@ impl<S: Source> Engine<S> {
         self.voices.fill(VOICE_SLOT);
         self.key_lift = [0.0; KEYS];
         self.open = [State::default(); OPEN_GROUPS];
-        self.open_live = 0;
+        self.open_live = [false; OPEN_GROUPS];
         self.duplex = [State::default(); DUPLEX_GROUPS];
         self.duplex_live = false;
         self.open_odd = false;
@@ -477,6 +514,9 @@ impl<S: Source> Engine<S> {
         self.board = [State::default(); BOARD_GROUPS];
         self.board_live = false;
         self.loud = 0.0;
+        self.thump = (0.0, 0.0);
+        self.onset.reset();
+        self.onset_second = [false; KEYS];
         self.eq = Eq::new(self.model.rate);
         self.sustain = 0.0;
         self.sostenuto = false;
@@ -514,7 +554,7 @@ impl<S: Source> Engine<S> {
             self.old = Some(core::mem::replace(&mut self.model, next));
             if !self.model.sympathetic {
                 self.open = [State::default(); OPEN_GROUPS];
-                self.open_live = 0;
+                self.open_live = [false; OPEN_GROUPS];
                 self.duplex = [State::default(); DUPLEX_GROUPS];
                 self.duplex_live = false;
                 self.open_odd = false;
@@ -526,15 +566,25 @@ impl<S: Source> Engine<S> {
                 self.board = [State::default(); BOARD_GROUPS];
                 self.board_live = false;
             }
+            // Its samples are the old model's, as are the strings of keys the new one does not have.
+            self.onset.reset();
+            for key in (0..KEYS).filter(|key| !self.model.keys.contains(key)) {
+                for g in open_groups(key) {
+                    (self.open[g], self.open_live[g]) = (State::default(), false);
+                }
+                self.open_carry[key] = 0.0;
+            }
+            self.duplex[self.model.duplex_keys.len().div_ceil(LANES)..].fill(State::default());
         }
         self.tuned.0 = f32::NAN; // the open strings are tuned again
     }
 
-    /// Strikes `key` (0 is A0) with a velocity of 0 to 1. Modeled sources re-strike the key's existing physical
+    /// Strikes `key` ([`FIRST_KEY`] is 0) with a velocity of 0 to 1. Modeled sources re-strike the key's existing physical
     /// strings; sampled/hybrid sources allocate an independent voice slot up to [`MAX_POLYPHONY`].
-    /// Gives up another voice when there are as many as allowed. Returns the voice slot index.
+    /// Gives up another voice when there are as many as allowed. Returns the voice slot index,
+    /// or [`MAX_POLYPHONY`] for a key the model does not have.
     pub fn strike(&mut self, key: usize, velocity: f32, p: &Params) -> usize {
-        if key >= KEYS {
+        if !self.model.keys.contains(&key) {
             return MAX_POLYPHONY;
         }
         let touch = powf(velocity.clamp(0.0, 1.0), exp2f(p.velocity_curve * 1.2));
@@ -546,6 +596,8 @@ impl<S: Source> Engine<S> {
             if v.active {
                 // What is left of a fade, or of a volume, becomes the string's own motion.
                 self.source.scale(key, v.gain);
+                self.onset.scale(key, v.gain);
+                self.onset.scale(key + KEYS, v.gain);
             }
             let caught = v.caught;
             *v = VoiceSlot { key: key as u8, held: true, active: true, lift: 1.0, caught, peak: touch, ..VOICE_SLOT };
@@ -575,9 +627,11 @@ impl<S: Source> Engine<S> {
         self.wake = true;
         let soft = self.soft * p.soft_depth;
         let cents = p.fine_tune_cents + p.stretch * self.model.stretch[key];
+        let speed = SLOWEST * powf(FASTEST / SLOWEST, touch);
+        self.thump.0 += self.model.thump.2 * speed / FASTEST;
         let strike = Strike {
             // The soft pedal shifts the action: fewer strings struck, by the felt's softer side.
-            speed: SLOWEST * powf(FASTEST / SLOWEST, touch) * (1.0 - 0.25 * soft),
+            speed: speed * (1.0 - 0.25 * soft),
             hardness: exp2f(4.0 * p.hardness - 1.6 * soft),
             strike_point: p.strike_point,
             detune: p.detune,
@@ -587,6 +641,10 @@ impl<S: Source> Engine<S> {
             touch,
         };
         self.source.strike(slot, key, &self.model.notes, &strike);
+        if let Some(onset) = &self.model.onset {
+            self.onset.strike(key + if self.onset_second[key] { KEYS } else { 0 }, key, onset, &strike);
+            self.onset_second[key] = !self.onset_second[key];
+        }
         slot
     }
     /// The key comes up. Its damper falls unless a pedal holds it.
@@ -740,10 +798,11 @@ impl<S: Source> Engine<S> {
         to[RESONANCE] = gain(p.resonance_db);
         to[PEDAL_RESONANCE] = gain(p.pedal_resonance_db);
         to[BOARD_LEVEL] = gain(p.board_db);
-        let (mic, shut) = (&MICS[p.mic.min(MICS.len() - 1)], 1.0 - p.lid.clamp(0.0, 1.0));
+        let place = p.mic.min(MICS - 1);
+        let (mic, body, shut) = (&PLACES[place], self.model.mics[place], 1.0 - p.lid.clamp(0.0, 1.0));
         to[WIDTH] = p.width * mic.width;
-        to[BODY_LOW] = gain(mic.low + LID_LOW * shut);
-        to[BODY_HIGH] = gain(mic.high + LID_HIGH * shut);
+        to[BODY_LOW] = gain(body.low + LID_LOW * shut);
+        to[BODY_HIGH] = gain(body.high + LID_HIGH * shut);
         to[DIRECT] = gain(mic.direct);
         to[TAIL] = mic.tail;
         to[LOW] = p.low_db - 6.0 * p.tone;
@@ -777,9 +836,9 @@ impl<S: Source> Engine<S> {
         let bridge = &mut bridge[..n];
         let mut knock = [0.0; CHUNK];
         let knock = &mut knock[..n];
-        // Between left and right.
-        let mut side = [0.0; CHUNK];
-        let side = &mut side[..n];
+        // Between left and right; and what is heard but does not move the bridge.
+        let (mut side, mut apart) = ([0.0; CHUNK], [0.0; CHUNK]);
+        let (side, apart) = (&mut side[..n], &mut apart[..n]);
         let curve = self.model.damper.curve;
         let undamped_from = usize::from(self.model.damper.highest + 1 - FIRST_KEY);
         let pedaled = powf(1.0 - pedal, curve);
@@ -821,12 +880,11 @@ impl<S: Source> Engine<S> {
             let buf = &mut voice_buf[..n];
             buf.fill(0.0);
             let sounds = self.source.render(slot, key, &self.model.notes, voice_damping, self.loud * UNHEARD, buf, knock);
-            any |= sounds;
             let from = v.gain;
             v.gain = if v.fading { (from - seconds / FADE).max(0.0) } else { from + (v.volume - from) * (seconds / FADE).min(1.0) };
             let slope = (v.gain - from) / n as f32;
             // Low strings to the left, as the player sits.
-            let place = 0.35 * (key as f32 / (KEYS - 1) as f32 * 2.0 - 1.0);
+            let place = 0.35 * ((f32::from(FIRST_KEY) + key as f32 - 21.0) / 87.0 * 2.0 - 1.0);
             if from != 1.0 || slope != 0.0 {
                 for (i, x) in buf.iter_mut().enumerate() {
                     *x *= from + slope * (i + 1) as f32;
@@ -842,17 +900,34 @@ impl<S: Source> Engine<S> {
                 *side += x * place;
             }
             v.peak = largest(buf);
+            let mut sounds = sounds;
+            if let Some(onset) = &self.model.onset {
+                buf.fill(0.0);
+                for of in [key, key + KEYS] {
+                    sounds |= self.onset.render(of, key, onset, voice_damping, 0.0, buf, &mut []);
+                }
+                for (i, x) in buf.iter().enumerate() {
+                    let x = x * (from + slope * (i + 1) as f32);
+                    apart[i] += x;
+                    side[i] += x * place;
+                }
+            }
+            any |= sounds;
             let faded = v.fading && v.gain == 0.0;
             if faded || (!sounds && !v.held) {
                 self.source.scale(slot, 0.0);
+                if self.model.onset.is_some() {
+                    self.onset.scale(key, 0.0);
+                    self.onset.scale(key + KEYS, 0.0);
+                }
                 *v = VoiceSlot { key: v.key, lift: v.lift, caught: v.caught, ..VOICE_SLOT };
                 ended(slot);
             }
         }
 
         for i in 0..n {
-            left[i] = bridge[i] - side[i];
-            right[i] = bridge[i] + side[i];
+            left[i] = bridge[i] + apart[i] - side[i];
+            right[i] = bridge[i] + apart[i] + side[i];
         }
         self.loud = largest(bridge);
         if self.model.sympathetic {
@@ -875,7 +950,12 @@ impl<S: Source> Engine<S> {
             self.change_model();
             self.enter = true;
         }
-        self.idle = !any && self.open_live == 0 && !self.duplex_live && !self.board_live && self.damper_noise + self.pedal_noise == 0.0;
+        self.idle = !any
+            && !self.open_live.contains(&true)
+            && !self.duplex_live
+            && !self.board_live
+            && self.thump == (0.0, 0.0)
+            && self.damper_noise + self.pedal_noise == 0.0;
         if self.idle {
             // As a new instrument: what is played next sounds the same however long this one has played.
             self.enter = false;
@@ -895,7 +975,7 @@ impl<S: Source> Engine<S> {
         let level = self.glide[RESONANCE] * (1.0 + (self.glide[PEDAL_RESONANCE] - 1.0) * pedal);
         let tuning = (p.fine_tune_cents, p.stretch);
         if self.tuned != tuning {
-            for key in 0..KEYS {
+            for key in self.model.keys.clone() {
                 let ratio = exp2f((tuning.0 + tuning.1 * self.model.stretch[key]) / 1200.0);
                 for g in open_groups(key) {
                     let (o, turn) = (&self.model.open[g], &mut self.open_turn[g]);
@@ -903,8 +983,9 @@ impl<S: Source> Engine<S> {
                         (turn.c[i], turn.s[i]) = retune(o.turn.c[i], o.turn.s[i], o.angle[i], ratio);
                     }
                 }
-                if key >= DUPLEX_FROM {
-                    let (g, i) = ((key - DUPLEX_FROM) / LANES, (key - DUPLEX_FROM) % LANES);
+                if self.model.duplex_keys.contains(&key) {
+                    let at = key - self.model.duplex_keys.start;
+                    let (g, i) = (at / LANES, at % LANES);
                     let (o, turn) = (&self.model.duplex[g], &mut self.duplex_turn[g]);
                     (turn.c[i], turn.s[i]) = retune(o.turn.c[i], o.turn.s[i], o.angle[i], ratio);
                 }
@@ -922,7 +1003,7 @@ impl<S: Source> Engine<S> {
         let heard = &mut heard[..steps];
         pairs(bridge, core::mem::replace(&mut self.bridge_carry, bridge[n - 1]), first, heard);
         let mut others = [0.0; CHUNK / 2];
-        for key in 0..KEYS {
+        for key in self.model.keys.clone() {
             let own = &self.own[key][..n];
             let carry = core::mem::replace(&mut self.open_carry[key], if key_active[key] { own[n - 1] } else { 0.0 });
             let drive = if self.key_lift[key] <= 0.0 || !driven {
@@ -939,9 +1020,9 @@ impl<S: Source> Engine<S> {
             };
             let damping = damping[key] * damping[key];
             // Two sides are enough to place them.
-            let sum = &mut sum[usize::from(key >= 40)][..steps];
+            let sum = &mut sum[usize::from(key >= MIDDLE)][..steps];
             for g in open_groups(key) {
-                let live = self.open_live & 1 << g != 0;
+                let live = self.open_live[g];
                 let (state, turn) = (&mut self.open[g], &self.open_turn[g]);
                 match drive {
                     Some(drive) => state.answer(turn, damping, &self.model.open[g].push, drive, sum),
@@ -951,9 +1032,9 @@ impl<S: Source> Engine<S> {
                 if state.peak() < REST {
                     // Pushed as softly as this, it would never get anywhere.
                     *state = State::default();
-                    self.open_live &= !(1 << g);
+                    self.open_live[g] = false;
                 } else {
-                    self.open_live |= 1 << g;
+                    self.open_live[g] = true;
                 }
             }
         }
@@ -961,7 +1042,7 @@ impl<S: Source> Engine<S> {
         let shimmer = &mut shimmer[..n];
         if driven || self.duplex_live {
             self.duplex_live = false;
-            for (g, state) in self.duplex.iter_mut().enumerate() {
+            for (g, state) in self.duplex.iter_mut().enumerate().take(self.model.duplex_keys.len().div_ceil(LANES)) {
                 state.answer(&self.duplex_turn[g], 1.0, &self.model.duplex[g].push, bridge, shimmer);
                 if state.peak() < REST {
                     *state = State::default();
@@ -970,7 +1051,7 @@ impl<S: Source> Engine<S> {
                 }
             }
         }
-        if self.open_live != 0 || self.open_last != [0.0; 2] {
+        if self.open_live.contains(&true) || self.open_last != [0.0; 2] {
             // Back to the full rate, half a step late: each step's sound, and between two the mean.
             let mut k = 0;
             for i in 0..n {
@@ -1003,11 +1084,25 @@ impl<S: Source> Engine<S> {
         for (x, k) in bridge.iter_mut().zip(knock) {
             *x += k * blow;
         }
+        // Without a board to ring with it, the mechanism is heard as it is.
+        let direct = self.model.board_scale == 0.0;
+        if self.thump != (0.0, 0.0) {
+            let (c, s, _) = self.model.thump;
+            let (mut v, mut w) = self.thump;
+            for (i, x) in bridge.iter_mut().enumerate() {
+                (v, w) = (c * v - s * w, s * v + c * w);
+                *x += w;
+                if direct {
+                    left[i] += w;
+                    right[i] += w;
+                }
+            }
+            self.thump = if v.abs().max(w.abs()) < REST { (0.0, 0.0) } else { (v, w) };
+        }
         if self.damper_noise + self.pedal_noise > 0.0 {
             let rate = self.model.rate;
             let (damper_fall, pedal_fall) = (1.0 - 55.0 / rate, 1.0 - 14.0 / rate);
             let color = (TAU as f32 * 900.0 / rate).min(1.0);
-            let direct = self.model.board_scale == 0.0;
             for (i, x) in bridge.iter_mut().enumerate() {
                 self.random = next_random(self.random);
                 let white = self.random as i32 as f32 * (1.0 / 2_147_483_648.0);
@@ -1024,7 +1119,7 @@ impl<S: Source> Engine<S> {
                 (self.damper_noise, self.pedal_noise, self.noise_low) = (0.0, 0.0, 0.0);
             }
         }
-        if self.model.board_scale == 0.0 || (!self.board_live && bridge.iter().all(|x| *x == 0.0)) {
+        if direct || (!self.board_live && bridge.iter().all(|x| *x == 0.0)) {
             return;
         }
         let n = bridge.len();
@@ -1107,7 +1202,7 @@ mod tests {
     fn the_duplex_scale_rings_on_after_a_treble_note_and_dies_away() {
         let p = Params { board_db: -60.0, ..Params::default() };
         for rate in [22_050.0, 48_000.0, 192_000.0] {
-            for key in [48, 50, 55, 60, 65, 70, 75, 80, 87] {
+            for key in [57, 59, 64, 69, 74, 79, 84, 89, 96] {
                 let out = shimmer(key, rate, &p);
                 assert!(out.iter().flatten().all(|x| x.is_finite() && x.abs() < 1.0));
                 let (played, ring) = (rms(&out[0]), rms(&out[1][..rate as usize / 10]));
@@ -1116,18 +1211,18 @@ mod tests {
             }
         }
         // It is resonance: the parameter that turns that off turns this off.
-        assert_eq!(rms(&shimmer(70, 48_000.0, &Params { resonance_db: -60.0, ..p })[1]), 0.0);
+        assert_eq!(rms(&shimmer(79, 48_000.0, &Params { resonance_db: -60.0, ..p })[1]), 0.0);
     }
 
     #[test]
     fn a_duplex_string_sounds_its_own_pitch() {
         let mut e = Engine::new(prepare(&Model::oscairn(), 48_000.0));
         let p = Params { stretch: 0.0, ..Params::default() };
-        e.strike(39, 0.5, &p);
+        e.strike(48, 0.5, &p);
         e.render(&p, &mut [0.0; 64], &mut [0.0; 64], |_, _| {});
-        for (key, partial) in [(48, 4), (62, 3), (87, 2)] {
-            let turn = &e.duplex_turn[(key - DUPLEX_FROM) / LANES];
-            let i = (key - DUPLEX_FROM) % LANES;
+        for (key, partial) in [(57, 4), (71, 3), (96, 2)] {
+            let turn = &e.duplex_turn[(key - 57) / LANES];
+            let i = (key - 57) % LANES;
             let hz = f64::from(turn.s[i].atan2(turn.c[i])) * 48_000.0 / TAU;
             let should = partial_hz(&Model::oscairn(), key, partial);
             assert!((hz / should - 1.0).abs() < 1.0e-4, "key {key}: {hz} Hz, not {should}");

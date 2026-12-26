@@ -4,10 +4,12 @@
 //!
 //! `voices <case> <0 or 1>` runs one case once, without or with its blocks measured, for an instruction counter.
 //! `voices render <file>` writes a fixed 12 s performance as raw 32-bit float stereo, to compare two builds by.
-use oscairn_piano_core::{prepare, Engine, Model, Params, KEYS};
+use oscairn_piano_core::{prepare, Engine, Model, Params};
 use std::time::Instant;
 
 const BLOCK: usize = 128;
+/// The built-in model's first key of 88.
+const A0: usize = 9;
 
 struct Case {
     name: &'static str,
@@ -17,10 +19,11 @@ struct Case {
     blocks: usize,
 }
 
-const CASES: [Case; 5] = [
+const CASES: [Case; 6] = [
     Case { name: "0 keys, pedal down", keys: 0, before: 40, blocks: 40 },
     Case { name: "16 keys 0.3 s after, pedal down", keys: 16, before: 110, blocks: 40 },
     Case { name: "48 keys 0.3 s after, pedal down", keys: 48, before: 110, blocks: 40 },
+    Case { name: "64 keys 0.3 s after, pedal down", keys: 64, before: 110, blocks: 40 },
     Case { name: "88 keys 0.3 s after, pedal down", keys: 88, before: 110, blocks: 40 },
     Case { name: "88 keys struck at once, pedal down, first 2 blocks", keys: 88, before: 0, blocks: 2 },
 ];
@@ -34,7 +37,7 @@ fn play(e: &mut Engine, p: &Params, blocks: usize) {
 }
 
 fn spread(keys: usize) -> impl Iterator<Item = usize> {
-    (0..keys).map(move |n| n * KEYS / keys.max(1))
+    (0..keys).map(move |n| A0 + n * 88 / keys.max(1))
 }
 
 /// Microseconds a block.
@@ -75,23 +78,23 @@ fn render(path: &str) {
     e.set_sustain(1.0, &p);
     for (i, chord) in [[3, 15, 22, 27], [8, 20, 27, 32], [10, 22, 29, 34], [15, 27, 34, 39]].iter().enumerate() {
         for &k in chord {
-            e.strike(k + 12, 0.3 + 0.15 * i as f32, &p);
+            e.strike(A0 + k + 12, 0.3 + 0.15 * i as f32, &p);
         }
         blocks(&mut e, 250);
     }
     e.set_sustain(0.0, &p);
     blocks(&mut e, 40);
     e.set_sustain(1.0, &p);
-    (0..KEYS).for_each(|k| _ = e.strike(k, 0.9, &p));
+    (A0..A0 + 88).for_each(|k| _ = e.strike(k, 0.9, &p));
     blocks(&mut e, 1800);
     e.release_all(&p);
     e.set_sustain(0.0, &p);
     blocks(&mut e, 60);
     e.set_sustain(1.0, &p);
     for (i, k) in [39, 43, 46, 51, 46, 43, 39, 27].iter().enumerate() {
-        e.strike(*k, 0.2 + 0.1 * i as f32, &p);
+        e.strike(A0 + k, 0.2 + 0.1 * i as f32, &p);
         blocks(&mut e, 30);
-        e.release(*k, &p);
+        e.release(A0 + k, &p);
     }
     blocks(&mut e, 1360);
     std::fs::write(path, out).expect("cannot write the file");

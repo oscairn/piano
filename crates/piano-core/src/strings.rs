@@ -6,7 +6,7 @@
 //! excites higher partials: velocity changes the tone with no layers and no filter. While they touch, each sample's
 //! force is solved together with the motion it causes, so the pair stays stable however stiff the felt is.
 
-use crate::math::{cos, exp, madd, powf, sin, sqrt, sqrtf};
+use crate::math::{cos, exp, gain, ln, madd, powf, sin, sqrt, sqrtf};
 use crate::model::{Model, PARTIALS};
 use crate::modes::{folds, retune, Lane, State, Sum, Turn, LANES};
 use crate::source::{Source, Strike};
@@ -117,7 +117,7 @@ pub struct StringTables {
 /// The frequency of a key's partial `n`, in tune at the first.
 pub(crate) fn partial_hz(model: &Model, key: usize, n: usize) -> f64 {
     let midi = f32::from(FIRST_KEY) + key as f32;
-    let b = model.strings.inharmonicity.linear(midi);
+    let b = model.voicing[key].inharmonicity.map_or_else(|| model.strings.inharmonicity.linear(midi), f64::from);
     let f0 = 440.0 * exp((f64::from(midi) - 69.0) / 12.0 * core::f64::consts::LN_2);
     let n = n as f64;
     f0 * n * sqrt((1.0 + b * n * n) / (1.0 + b))
@@ -126,13 +126,18 @@ pub(crate) fn partial_hz(model: &Model, key: usize, n: usize) -> f64 {
 /// The loss per second of a partial of a key, as an exponent.
 pub(crate) fn partial_loss(model: &Model, key: usize, hz: f64) -> f64 {
     let decay = model.strings.decay.ratio(f32::from(FIRST_KEY) + key as f32);
-    3.0 * LN_10 * (1.0 / decay + f64::from(model.strings.high_loss) * hz * hz * 1.0e-6)
+    3.0 * LN_10 * (1.0 / decay + f64::from(model.strings.high_loss) * hz * hz * 1.0e-6) / f64::from(model.voicing[key].decay)
 }
 
 /// How well the board gives a frequency to the air: little below its size, and falling again at the top.
 pub(crate) fn radiation(hz: f64) -> f64 {
     let low = (hz / 65.0) * (hz / 65.0);
     low / (1.0 + low) / sqrt(1.0 + (hz / 4500.0) * (hz / 4500.0))
+}
+
+/// How a string's frequency is heard: in the air, by the pickups of an electric grand, or both.
+fn heard(model: &Model, hz: f64) -> f64 {
+    model.pickup.map_or_else(|| radiation(hz), |p| radiation(hz) + f64::from(p.blend) * (p.hears(hz) - radiation(hz)))
 }
 
 impl StringTables {
@@ -146,7 +151,9 @@ impl StringTables {
                 let midi = f32::from(FIRST_KEY) + key as f32;
                 let mass = model.strings.mass.ratio(midi);
                 let impedance = 2.0 * partial_hz(model, key, 1) * mass;
-                let even = exp(model.level.linear(midi) * LN_10 / 20.0);
+                let even = exp(model.level_of(key) * LN_10 / 20.0);
+                let (stiffness, _, width) = model.hammer.felt(midi);
+                let tilt = f64::from(model.voicing[key].brightness) * LN_10 / 20.0 / core::f64::consts::LN_2;
                 let level = even * OUTPUT * impedance;
                 let mut partials = [Partial::default(); PARTIALS];
                 let mut len = 0;
@@ -158,13 +165,13 @@ impl StringTables {
                     let angle = TAU * hz * dt;
                     // The bridge end of odd and even partials pulls opposite ways.
                     let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
-                    let across = 0.012 * (i + 1) as f64;
+                    let across = 0.012 * f64::from(width) * (i + 1) as f64;
                     *p = Partial {
                         angle: angle as f32,
                         c: cos(angle) as f32,
                         s: sin(angle) as f32,
                         loss: (partial_loss(model, key, hz) * dt) as f32,
-                        out: (sign * level * radiation(hz)) as f32,
+                        out: (sign * level * heard(model, hz) * exp(tilt * ln(hz / partial_hz(model, key, 1)))) as f32,
                         width: (1.0 / (1.0 + across * across)) as f32,
                     };
                     len = i + 1;
@@ -175,14 +182,16 @@ impl StringTables {
                     push: (2.0 * dt / mass) as f32,
                     strike_point: model.hammer.strike_point.linear(midi) as f32,
                     detune: (model.strings.detune.linear(midi) / 2400.0 * core::f64::consts::LN_2) as f32,
-                    stiffness: model.hammer.stiffness.ratio(midi) as f32,
+                    stiffness,
                     exponent: model.hammer.exponent.linear(midi) as f32,
                     mass: model.hammer.mass.ratio(midi) as f32,
-                    phantom: Phantom::new(midi, LENGTHWISE * partial_hz(model, key, 1), even, rate),
+                    phantom: Phantom::new(midi, LENGTHWISE * partial_hz(model, key, 1), rate, |hz| {
+                        f64::from(gain(model.strings.phantom)) * heard(model, hz) / even
+                    }),
                 }
             })
             .collect();
-        StringTables { keys: keys.into_boxed_slice(), loss: model.hammer.loss, memory: (1.0 - exp(-dt / FELT_MEMORY)) as f32, dt: dt as f32 }
+        StringTables { keys: keys.into_boxed_slice(), loss: model.hammer.felt(60.0).1, memory: (1.0 - exp(-dt / FELT_MEMORY)) as f32, dt: dt as f32 }
     }
 }
 
@@ -208,8 +217,9 @@ struct Phantom {
 }
 
 impl Phantom {
-    /// `even` is the model's level for the key: it makes a note louder, not its string's swing wider.
-    fn new(midi: f32, hz: f64, even: f64, rate: f64) -> Phantom {
+    /// `level` is how loud a frequency is heard. The model's level for the key is taken out of it: that makes a note
+    /// louder, not its string's swing wider.
+    fn new(midi: f32, hz: f64, rate: f64, level: impl Fn(f64) -> f64) -> Phantom {
         let mut p = Phantom::default();
         let (full, none) = PHANTOM_KEYS;
         let bass = f64::from(((none - midi) / (none - full)).clamp(0.0, 1.0));
@@ -224,7 +234,7 @@ impl Phantom {
             let line = 0.5 + 0.5 * cos(0.5 * angle);
             p.turn.c[i] = (radius * cos(angle)) as f32;
             p.turn.s[i] = (radius * sin(angle)) as f32;
-            p.push[i] = (PHANTOM * bass * radiation(hz) / (even * line)) as f32;
+            p.push[i] = (PHANTOM * bass * level(hz) / line) as f32;
         }
         p
     }
@@ -728,7 +738,7 @@ mod tests {
     fn a_partial_with_a_node_where_the_hammer_strikes_stays_silent() {
         let model = Model::oscairn();
         let tables = StringTables::new(&model, RATE);
-        let key = 24;
+        let key = 33;
         let mut source = Modeled::new();
         // Strike at an eighth of the length: partials 8, 16, ... rest there.
         source.strike(key, key, &tables, &blow(2.0, 1.0, 0.125 / tables.keys[key].strike_point));
@@ -753,7 +763,7 @@ mod tests {
     #[test]
     fn a_stretched_string_sounds_the_sums_and_differences_of_its_partials() {
         let play = |size: f64| {
-            let mut phantom = Phantom::new(33.0, 830.0, 1.0, RATE);
+            let mut phantom = Phantom::new(33.0, 830.0, RATE, radiation);
             let mut out = vec![0.0; 48_000];
             for (at, out) in out.chunks_mut(CHUNK).enumerate() {
                 let mut string = [0.0; CHUNK];
@@ -804,7 +814,7 @@ mod tests {
             let added: Vec<f32> = with.iter().zip(&without).map(|(a, b)| a - b).collect();
             (rms(&without), rms(&added))
         };
-        for key in [3, 12, 24] {
+        for key in [12, 21, 33] {
             let ((soft, soft_added), (mid, mid_added), (loud, loud_added)) = (play(key, 0.35), play(key, 1.4), play(key, 5.5));
             assert!(soft_added < 0.005 * soft, "key {key}: soft notes are not clean");
             assert!(loud_added > 0.05 * loud && loud_added < 0.5 * loud, "key {key}: {loud_added} of {loud}");
@@ -813,7 +823,7 @@ mod tests {
                 assert!((1.8..3.0).contains(&order), "key {key}: grows by the power {order}");
             }
         }
-        for key in [39, 60, 87] {
+        for key in [48, 69, 96] {
             assert_eq!(play(key, 5.5).1, 0.0, "key {key}");
         }
     }
@@ -823,7 +833,7 @@ mod tests {
     #[test]
     fn a_string_left_alone_rings_as_its_modes_do() {
         let tables = StringTables::new(&Model::oscairn(), RATE);
-        for key in [0, 12, 30, 45, 60, KEYS - 1] {
+        for key in [0, 9, 21, 39, 54, 69, KEYS - 1] {
             let mut source = Modeled::new();
             source.strike(key, key, &tables, &blow(4.0, 1.0, 1.0));
             while source.voices[key].felt.active {

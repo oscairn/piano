@@ -23,7 +23,9 @@ This is the first milestone of [oscairn/piano#1](https://github.com/oscairn/pian
   dampers and pedal.
 - **Models.** The built-in one is **Oscairn**; others are library items chosen in a picker
   ([docs/models.md](docs/models.md)). A model is modeled, sampled (`.owf`/`.osp` recordings with modeled dampers and
-  pedals) or hybrid (recordings with modeled open strings and soundboard as well).
+  pedals) or hybrid (recordings with modeled open strings and soundboard as well, or recorded onsets over modeled
+  strings). It may have up to 97 keys, C0 to C8, a voicing for each of them, a muffler, an electric grand's pickups, and
+  the sound of the key landing on its bed.
 - **26 parameters** ([docs/parameters.md](docs/parameters.md)), a layout of six pages, saved state, and an init library.
 
 It reports no latency and allocates nothing while it plays.

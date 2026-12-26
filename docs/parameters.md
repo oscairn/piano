@@ -50,6 +50,6 @@ existed gets those.
 | CC 67, soft | Continuous: fewer strings struck by softer felt, for the notes struck while it is down |
 | CC 120, 121, 123 to 127 | All sound off, controllers reset, all notes off |
 
-Pitch bend and the modulation wheel do nothing, as on a piano. The piano has the keys 21 (A0) to 108 (C8); notes outside
-end at once. Modeled pianos have one physical string set per key (a key struck again strikes the moving string); sampled
+Pitch bend and the modulation wheel do nothing, as on a piano. The piano has the keys its model has, 21 (A0) to 108 (C8) unless
+it says otherwise and at most 12 (C0) to 108; notes outside end at once. Modeled pianos have one physical string set per key (a key struck again strikes the moving string); sampled
 and hybrid models support up to 256 overlapping voices across repeated strikes.

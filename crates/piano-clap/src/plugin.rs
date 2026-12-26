@@ -24,7 +24,7 @@ pub struct Piano {
     notes: [Option<Note>; MAX_POLYPHONY],
 }
 
-/// The key a note plays, if the piano has it.
+/// The key a note plays, if a piano can have it.
 fn key_of(note: &Note) -> Option<usize> {
     usize::try_from(i32::from(note.key) - i32::from(FIRST_KEY)).ok().filter(|k| *k < KEYS)
 }
@@ -104,10 +104,13 @@ impl Plugin for Piano {
                     return;
                 };
                 let slot = engine.strike(key, velocity as f32, &params::read(block.params()));
-                if slot < MAX_POLYPHONY {
-                    if let Some(before) = self.notes[slot].replace(note) {
-                        block.note_end(before, 0);
-                    }
+                // None for a key the model does not have.
+                let Some(place) = self.notes.get_mut(slot) else {
+                    block.note_end(note, 0);
+                    return;
+                };
+                if let Some(before) = place.replace(note) {
+                    block.note_end(before, 0);
                 }
             }
             Event::NoteOff { note, .. } => {

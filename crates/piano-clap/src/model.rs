@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Piano model items (RFC 0052): type `org.oscairn.piano.model`, version 1 (docs/models.md).
+//! Piano model items (RFC 0052): type `org.oscairn.piano.model`, versions 1 and 2 (docs/models.md).
 //!
 //! An item is a `<name>.opiano-model` folder holding `model.json`. Files are untrusted: anything unknown, of the wrong
 //! type or out of range is refused, never clamped. What a file leaves out is the built-in model's.
-use oscairn_piano_core::{BoardMode, Curve, Model, SampleBank, SampleRegion, SourceKind, BOARD_MODES, CURVE_POINTS, PARTIALS};
+use oscairn_piano_core::{
+    BoardMode, Curve, KeyBottom, Model, Muffler, Pickup, SampleBank, SampleRegion, SourceKind, Voicing, BOARD_MODES, CURVE_POINTS, FIRST_KEY, KEYS, PARTIALS,
+};
 use oscairn_sample_io::pack::{Decoder, Found, Pack};
 use oscairn_sample_playback::SampleView;
 use samplepack::waveform::{Waveform, MAX_BYTES as MAX_WAVEFORM_BYTES};
@@ -15,7 +17,12 @@ use std::path::{Path, PathBuf};
 /// The item type and the documents' format.
 pub const FORMAT: &str = "org.oscairn.piano.model";
 /// The highest document version this build reads.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
+/// The first and last MIDI key a model can have.
+const LOWEST: u64 = FIRST_KEY as u64;
+const HIGHEST: u64 = LOWEST + KEYS as u64 - 1;
+/// Seconds an onset's recording may last: what is left of a blow without its partials is short, a whole note is not.
+const MAX_ONSET: f32 = 1.0;
 /// The largest document read.
 const MAX_BYTES: u64 = 1 << 20;
 /// Maximum total decoded PCM sample bytes held in memory per model (128 MiB).
@@ -30,7 +37,7 @@ pub enum WaveformRef {
     Local(String),
 }
 
-/// The `notes` section of a `"hybrid"` or `"sampled"` piano model.
+/// The `notes` section of a `"hybrid"` or `"sampled"` piano model, or the `onset` section of a `"hybrid"` one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotesSpec {
     pub waveform: WaveformRef,
@@ -114,6 +121,14 @@ impl<'a> Fields<'a> {
         *to = Curve::new(&points).ok_or_else(|| format!("{}.{name} needs 1 to {CURVE_POINTS} points in rising key order", self.path))?;
         Ok(())
     }
+    /// A field of a later version: left in place where the document's does not have it, to be refused as unknown.
+    fn since(&mut self, has: bool, name: &str) -> Option<Value> {
+        if has {
+            self.map.remove(name)
+        } else {
+            None
+        }
+    }
     /// The object `name`, empty when left out.
     fn object<'b>(&mut self, name: &'b str) -> Result<Fields<'b>, String> {
         Fields::new(name, self.map.remove(name).unwrap_or_else(|| Value::Object(Map::new())))
@@ -193,6 +208,12 @@ pub fn load(path: &Path, resolver: &dyn SampleResolver) -> Result<(ParsedModel, 
     };
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let (bank, deps) = load_samples(notes, dir, resolver)?;
+    if parsed.source == SourceKind::Onset {
+        let long = bank.samples.iter().any(|s| s.frames() as f32 > MAX_ONSET * s.rate());
+        if long || bank.regions.iter().any(|r| r.looped) {
+            return Err(format!("onset: a recording is looped or longer than {MAX_ONSET} s: it must be the blow alone, without the note's partials"));
+        }
+    }
     Ok((parsed, Some(bank), deps))
 }
 
@@ -212,11 +233,13 @@ pub fn parse_document(text: &str) -> Result<ParsedModel, String> {
     if doc.map.remove("format").as_ref().and_then(Value::as_str) != Some(FORMAT) {
         return Err(format!("the format is not {FORMAT}"));
     }
-    match doc.map.remove("version").as_ref().and_then(Value::as_u64) {
-        Some(1) => {}
-        Some(v) => return Err(format!("model version {v} needs a newer Oscairn Piano: this one reads version {VERSION}")),
+    // What version 1 does not have stays in the document there, and is refused as unknown.
+    let second = match doc.map.remove("version").as_ref().and_then(Value::as_u64) {
+        Some(1) => false,
+        Some(2) => true,
+        Some(v) => return Err(format!("model version {v} needs a newer Oscairn Piano: this one reads up to version {VERSION}")),
         None => return Err("the model has no version".into()),
-    }
+    };
     let mut info = Fields::new("info", doc.map.remove("info").ok_or("the model has no info")?)?;
     let id = info.map.remove("id").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
@@ -230,18 +253,32 @@ pub fn parse_document(text: &str) -> Result<ParsedModel, String> {
         info.map.remove(field);
     }
     info.done()?;
-    let source = match doc.map.remove("source").as_ref().and_then(Value::as_str) {
+    let mut source = match doc.map.remove("source").as_ref().and_then(Value::as_str) {
         Some("modeled") => SourceKind::Modeled,
         Some("hybrid") => SourceKind::Hybrid,
         Some("sampled") => SourceKind::Sampled,
         _ => return Err("source is not \"modeled\", \"hybrid\" or \"sampled\"".into()),
     };
 
+    let onset = doc.since(second, "onset");
+    if onset.is_some() && source != SourceKind::Hybrid {
+        return Err("only a hybrid piano may have \"onset\"".into());
+    }
     let notes = match (source, doc.map.remove("notes")) {
+        (SourceKind::Hybrid, notes) if onset.is_some() => {
+            if notes.is_some() {
+                return Err("a hybrid piano has \"notes\" or \"onset\", not both: whole notes have their onset already".into());
+            }
+            let mut o = Fields::new("onset", onset.unwrap_or_default())?;
+            let waveform = parse_waveform_ref("onset.waveform", &o.map.remove("waveform").ok_or("onset has no waveform")?)?;
+            o.done()?;
+            source = SourceKind::Onset;
+            Some(NotesSpec { waveform, pedal_down: false, soft: None })
+        }
         (SourceKind::Modeled, Some(_)) => return Err("a modeled piano may not have \"notes\"".into()),
         (SourceKind::Modeled, None) => None,
-        (SourceKind::Hybrid | SourceKind::Sampled, None) => return Err("a hybrid or sampled piano must have \"notes\"".into()),
-        (SourceKind::Hybrid | SourceKind::Sampled, Some(v)) => {
+        (_, None) => return Err("a hybrid or sampled piano must have \"notes\"".into()),
+        (_, Some(v)) => {
             let mut n = Fields::new("notes", v)?;
             let wf = n.map.remove("waveform").ok_or("notes has no waveform")?;
             let waveform = parse_waveform_ref("notes.waveform", &wf)?;
@@ -257,6 +294,19 @@ pub fn parse_document(text: &str) -> Result<ParsedModel, String> {
     };
 
     let mut m = Model::oscairn();
+    if second {
+        for (name, to) in [("lowKey", &mut m.low_key), ("highKey", &mut m.high_key)] {
+            if let Some(key) = doc.whole(name, LOWEST, HIGHEST)? {
+                *to = key as u8;
+            }
+        }
+        if m.low_key > m.high_key {
+            return Err("model.lowKey is above model.highKey".into());
+        }
+        if let Some(voicing) = doc.map.remove("voicing") {
+            read_voicing(voicing, source, &mut m)?;
+        }
+    }
     doc.curve("level", -24.0, 24.0, &mut m.level)?;
     let mut tuning = doc.object("tuning")?;
     tuning.curve("stretch", -100.0, 100.0, &mut m.stretch)?;
@@ -266,7 +316,7 @@ pub fn parse_document(text: &str) -> Result<ParsedModel, String> {
     damper.f32("start", 0.0, 1.0, &mut m.damper.start)?;
     damper.f32("end", 0.0, 1.0, &mut m.damper.end)?;
     damper.f32("curve", 0.5, 8.0, &mut m.damper.curve)?;
-    if let Some(key) = damper.whole("highestDamped", 21, 108)? {
+    if let Some(key) = damper.whole("highestDamped", if second { LOWEST } else { 21 }, HIGHEST)? {
         m.damper.highest = key as u8;
     }
     damper.curve("time", 0.01, 10.0, &mut m.damper.time)?;
@@ -276,12 +326,16 @@ pub fn parse_document(text: &str) -> Result<ParsedModel, String> {
     }
 
     if source == SourceKind::Sampled {
-        for forbidden in ["hammer", "strings", "soundboard"] {
+        for forbidden in ["hammer", "strings", "soundboard", "pickup", "keyBottom"] {
             if doc.map.contains_key(forbidden) {
                 return Err(format!("a sampled piano may not have \"{forbidden}\""));
             }
         }
     } else {
+        if source == SourceKind::Onset {
+            // The recorded blow has its knock in it.
+            m.hammer.knock = -60.0;
+        }
         let mut hammer = doc.object("hammer")?;
         hammer.curve("mass", 1.0e-4, 0.1, &mut m.hammer.mass)?;
         hammer.curve("stiffness", 1.0e6, 1.0e14, &mut m.hammer.stiffness)?;
@@ -289,6 +343,15 @@ pub fn parse_document(text: &str) -> Result<ParsedModel, String> {
         hammer.f32("loss", 0.0, 0.9, &mut m.hammer.loss)?;
         hammer.curve("strikePoint", 0.01, 0.5, &mut m.hammer.strike_point)?;
         hammer.f32("knock", -60.0, 24.0, &mut m.hammer.knock)?;
+        if let Some(v) = hammer.since(second, "muffler") {
+            let mut f = Fields::new("hammer.muffler", v)?;
+            let mut muffler = Muffler { stiffness: 0.05, loss: 0.5, width: 2.0 };
+            f.f32("stiffness", 0.001, 1.0, &mut muffler.stiffness)?;
+            f.f32("loss", 0.0, 0.9, &mut muffler.loss)?;
+            f.f32("width", 1.0, 10.0, &mut muffler.width)?;
+            f.done()?;
+            m.hammer.muffler = Some(muffler);
+        }
         hammer.done()?;
 
         let mut strings = doc.object("strings")?;
@@ -300,6 +363,21 @@ pub fn parse_document(text: &str) -> Result<ParsedModel, String> {
         strings.curve("decay", 0.05, 120.0, &mut m.strings.decay)?;
         strings.f32("highLoss", 0.0, 10.0, &mut m.strings.high_loss)?;
         strings.curve("detune", 0.0, 50.0, &mut m.strings.detune)?;
+        if second {
+            strings.f32("phantom", -60.0, 12.0, &mut m.strings.phantom)?;
+            let mut duplex = Fields::new("strings.duplex", strings.map.remove("duplex").unwrap_or_else(|| Value::Object(Map::new())))?;
+            let d = &mut m.strings.duplex;
+            duplex.f32("level", -60.0, 12.0, &mut d.level)?;
+            for (name, to) in [("from", &mut d.from), ("to", &mut d.to)] {
+                if let Some(key) = duplex.whole(name, LOWEST, HIGHEST)? {
+                    *to = key as u8;
+                }
+            }
+            if d.from > d.to {
+                return Err("strings.duplex.from is above strings.duplex.to".into());
+            }
+            duplex.done()?;
+        }
         strings.done()?;
 
         let mut board = doc.object("soundboard")?;
@@ -322,11 +400,75 @@ pub fn parse_document(text: &str) -> Result<ParsedModel, String> {
                 f.done()?;
             }
         }
+        if let Some(v) = board.since(second, "mics") {
+            let mut mics = Fields::new("soundboard.mics", v)?;
+            for (name, to) in ["player", "close", "stage", "room"].into_iter().zip(&mut m.board.mics) {
+                let mut mic = mics.object(name)?;
+                mic.f32("low", -24.0, 24.0, &mut to.low)?;
+                mic.f32("high", -24.0, 24.0, &mut to.high)?;
+                mic.done()?;
+            }
+            mics.done()?;
+        }
         board.done()?;
+
+        if let Some(v) = doc.since(second, "pickup") {
+            if source == SourceKind::Hybrid {
+                return Err("a hybrid piano with notes may not have \"pickup\": its recordings are what the pickup heard".into());
+            }
+            let mut f = Fields::new("pickup", v)?;
+            let mut pickup = Pickup { blend: 1.0, level: 0.0 };
+            f.f32("blend", 0.0, 1.0, &mut pickup.blend)?;
+            f.f32("level", -24.0, 24.0, &mut pickup.level)?;
+            f.done()?;
+            m.pickup = Some(pickup);
+        }
+        if let Some(v) = doc.since(second, "keyBottom") {
+            let mut f = Fields::new("keyBottom", v)?;
+            let mut bottom = KeyBottom { level: -30.0, hz: 90.0, decay: 0.08 };
+            f.f32("level", -60.0, 0.0, &mut bottom.level)?;
+            f.f32("hz", 20.0, 2000.0, &mut bottom.hz)?;
+            f.f32("decay", 0.005, 1.0, &mut bottom.decay)?;
+            f.done()?;
+            m.key_bottom = Some(bottom);
+        }
     }
 
     doc.done()?;
     Ok(ParsedModel { id, source, model: m, notes })
+}
+
+/// `[{"key": 60, "level": -1.5, ...}, ...]`.
+fn read_voicing(value: Value, source: SourceKind, m: &mut Model) -> Result<(), String> {
+    let Value::Array(keys) = value else { return Err("voicing is not a list".into()) };
+    let mut seen = [false; KEYS];
+    for of in keys {
+        let mut f = Fields::new("voicing", of)?;
+        let key = f.whole("key", m.low_key.into(), m.high_key.into())?.ok_or("voicing: an entry has no key")?;
+        let at = (key - LOWEST) as usize;
+        if std::mem::replace(&mut seen[at], true) {
+            return Err(format!("voicing: key {key} is there twice"));
+        }
+        // A recording has these in it. A hybrid piano's own strings still ring with it, as long and as stiff as they are.
+        let recorded: &[&str] = match source {
+            SourceKind::Sampled => &["inharmonicity", "brightness", "decay"],
+            SourceKind::Hybrid => &["brightness"],
+            SourceKind::Modeled | SourceKind::Onset => &[],
+        };
+        if let Some(name) = recorded.iter().find(|name| f.map.contains_key(**name)) {
+            return Err(format!("voicing.{name} is for modeled strings, not recorded ones"));
+        }
+        let v: &mut Voicing = &mut m.voicing[at];
+        if let Some(b) = f.map.remove("inharmonicity") {
+            v.inharmonicity = Some(f.number("inharmonicity", &b, 0.0, 0.1)? as f32);
+        }
+        f.f32("brightness", -6.0, 6.0, &mut v.brightness)?;
+        f.f32("decay", 0.1, 10.0, &mut v.decay)?;
+        f.f32("level", -24.0, 24.0, &mut v.level)?;
+        f.f32("tuning", -100.0, 100.0, &mut v.tuning)?;
+        f.done()?;
+    }
+    Ok(())
 }
 
 /// Scans `.osp` pack files in `dir` (and `dir/samples`) as a local fallback when the host does not resolve a sample.
@@ -464,6 +606,7 @@ pub fn load_samples(spec: &NotesSpec, dir: &Path, resolver: &dyn SampleResolver)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oscairn_piano_core::{Board, Duplex};
 
     fn document(rest: &str) -> String {
         format!(r#"{{"format": "{FORMAT}", "version": 1, "info": {{"id": "com.example.a", "name": "A"}}, "source": "modeled"{rest}}}"#)
@@ -484,6 +627,88 @@ mod tests {
         let example = docs.split("```json").nth(1).and_then(|s| s.split("```").next()).expect("docs/models.md has no example");
         let (id, m) = parse(example).unwrap();
         assert_eq!((id.as_str(), m.board.len), ("com.example.piano.small-upright", 2));
+        assert_eq!((m.low_key, m.high_key), (21, 108));
+        let voiced = Voicing { inharmonicity: Some(0.0003), brightness: -0.5, decay: 1.2, level: 0.8, tuning: -1.5 };
+        assert_eq!((m.voicing[45 - 12], m.voicing[46 - 12]), (voiced, Voicing { level: -0.6, ..Voicing::NONE }));
+        assert_eq!(m.voicing.iter().filter(|v| **v != Voicing::NONE).count(), 2);
+        assert_eq!(m.hammer.muffler, Some(Muffler { stiffness: 0.05, loss: 0.5, width: 2.0 }));
+        assert_eq!((m.strings.phantom, m.strings.duplex), (-6.0, Duplex { level: -3.0, from: 72, to: 100 }));
+        assert_eq!(m.board.mics, Board::MICS);
+        assert_eq!((m.pickup, m.key_bottom), (Some(Pickup { blend: 0.2, level: 0.0 }), Some(KeyBottom { level: -30.0, hz: 90.0, decay: 0.08 })));
+    }
+
+    /// The example this format's documentation had when version 1 was all there was.
+    #[test]
+    fn a_version_1_document_is_what_it_was() {
+        let old = include_str!("../../../tests/models/version-1.json");
+        let (_, m) = parse(old).unwrap();
+        assert_eq!(parse(&old.replace("\"version\": 1", "\"version\": 2")).unwrap().1, m);
+        let own = Model::oscairn();
+        assert_eq!((m.low_key, m.high_key, m.voicing, m.pickup, m.key_bottom), (21, 108, own.voicing, None, None));
+        assert_eq!((m.strings.phantom, m.strings.duplex, m.board.mics, m.hammer.muffler), (0.0, own.strings.duplex, own.board.mics, None));
+        assert_eq!((m.hammer.loss, m.hammer.knock, m.strings.partials, m.strings.high_loss, m.damper.highest, m.board.len), (0.3, 2.0, 64, 0.035, 88, 2));
+        for field in [
+            r#""lowKey": 12"#,
+            r#""highKey": 100"#,
+            r#""voicing": []"#,
+            r#""pickup": {}"#,
+            r#""keyBottom": {}"#,
+            r#""onset": {"waveform": "a.owf"}"#,
+            r#""hammer": {"muffler": {}}"#,
+            r#""strings": {"phantom": 0}"#,
+            r#""strings": {"duplex": {}}"#,
+            r#""soundboard": {"mics": {}}"#,
+        ] {
+            let e = parse(&document(&format!(", {field}"))).expect_err(field);
+            assert!(e.contains("unknown field"), "{field}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_version_2_document_is_checked() {
+        let second = |rest: &str| document(rest).replace("\"version\": 1", "\"version\": 2");
+        assert_eq!(parse(&second("")).unwrap().1, Model::oscairn());
+        let (_, m) = parse(&second(r#", "lowKey": 12, "damper": {"highestDamped": 12}, "voicing": [{"key": 12, "tuning": 3}]"#)).unwrap();
+        assert_eq!((m.low_key, m.high_key, m.damper.highest, m.voicing[0].tuning), (12, 108, 12, 3.0));
+        let (_, m) = parse(&second(r#", "soundboard": {"mics": {"stage": {"high": -4}}}, "keyBottom": {}, "pickup": {}, "hammer": {"muffler": {}}"#)).unwrap();
+        assert_eq!((m.board.mics[2].low, m.board.mics[2].high), (Board::MICS[2].low, -4.0));
+        assert!(m.key_bottom.is_some() && m.pickup.is_some() && m.hammer.muffler.is_some());
+
+        let onset = |rest: &str| second(rest).replace("modeled", "hybrid");
+        let parsed = parse_document(&onset(r#", "onset": {"waveform": "a.owf"}, "pickup": {}"#)).unwrap();
+        assert_eq!((parsed.source, parsed.model.hammer.knock), (SourceKind::Onset, -60.0));
+        assert_eq!(parsed.notes.unwrap().waveform, WaveformRef::Local("a.owf".into()));
+        let refused = |text: String, reason: &str| {
+            let e = parse(&text).expect_err(&text);
+            assert!(e.contains(reason), "{e:?} does not say {reason:?}");
+        };
+        refused(onset(r#", "onset": {"waveform": "a.owf"}, "notes": {"waveform": "b.owf"}"#), "not both");
+        refused(onset(r#", "onset": {}"#), "no waveform");
+        refused(onset(r#", "onset": {"waveform": "a.owf", "pedal": "up"}"#), "unknown field");
+        refused(second(r#", "onset": {"waveform": "a.owf"}"#), "only a hybrid");
+        refused(onset(r#", "notes": {"waveform": "a.owf"}, "pickup": {}"#), "may not have \"pickup\"");
+        refused(onset(r#", "notes": {"waveform": "a.owf"}, "voicing": [{"key": 60, "brightness": 1}]"#), "for modeled strings");
+        let sampled = |rest: &str| second(&format!(r#", "notes": {{"waveform": "a.owf"}}{rest}"#)).replace("modeled", "sampled");
+        assert!(parse(&sampled(r#", "voicing": [{"key": 60, "level": 1, "tuning": 1}]"#)).is_ok());
+        refused(sampled(r#", "voicing": [{"key": 60, "decay": 1}]"#), "for modeled strings");
+        refused(sampled(r#", "keyBottom": {}"#), "may not have \"keyBottom\"");
+        for (rest, reason) in [
+            (r#", "lowKey": 11"#, "from 12 to 108"),
+            (r#", "highKey": 109"#, "from 12 to 108"),
+            (r#", "lowKey": 60, "highKey": 59"#, "above"),
+            (r#", "voicing": {}"#, "not a list"),
+            (r#", "voicing": [{"level": 1}]"#, "no key"),
+            (r#", "voicing": [{"key": 20}]"#, "from 21 to 108"),
+            (r#", "voicing": [{"key": 60}, {"key": 60}]"#, "twice"),
+            (r#", "voicing": [{"key": 60, "decay": 0}]"#, "from 0.1 to 10"),
+            (r#", "voicing": [{"key": 60, "color": 0}]"#, "unknown field"),
+            (r#", "strings": {"duplex": {"from": 90, "to": 80}}"#, "above"),
+            (r#", "pickup": {"blend": 1.5}"#, "from 0 to 1"),
+            (r#", "hammer": {"muffler": {"stiffness": 0}}"#, "from 0.001 to 1"),
+            (r#", "soundboard": {"mics": {"ceiling": {}}}"#, "unknown field"),
+        ] {
+            refused(second(rest), reason);
+        }
     }
 
     #[test]
@@ -514,7 +739,7 @@ mod tests {
         refused("[]", "not an object");
         refused("{", "not JSON");
         refused(&document("").replace(FORMAT, "org.example"), "format");
-        refused(&document("").replace("\"version\": 1", "\"version\": 2"), "newer");
+        refused(&document("").replace("\"version\": 1", "\"version\": 3"), "newer");
         refused(&document("").replace("modeled", "hybrid"), "must have \"notes\"");
         refused(&document("").replace("modeled", "sampled"), "must have \"notes\"");
         refused(&document(r#", "notes": {"waveform": "a.owf"}"#), "may not have \"notes\"");

@@ -13,7 +13,7 @@ fn main() {
     }
     let p = Params::default();
     println!("key vel   peak    rms  centroid  t20*3");
-    for key in (0..88).step_by(6).chain([87]) {
+    for key in (9..97).step_by(6).chain([96]) {
         for velocity in [10, 45, 80, 105, 127] {
             let mut e = Engine::new(prepare(&Model::oscairn(), RATE));
             e.strike(key, velocity as f32 / 127.0, &p);
@@ -28,7 +28,7 @@ fn main() {
             let window = 2400;
             let start = rms(&x[window..2 * window]);
             let t20 = x.chunks(window).skip(1).position(|w| rms(w) < start * 0.1).map_or(f64::NAN, |i| i as f64 * 0.05);
-            println!("{:3} {velocity:3} {:6.1} {:6.1} {centroid:9.0} {:6.1}", key + 21, 20.0 * peak.log10(), 20.0 * rms(&x[..24_000]).log10(), 3.0 * t20);
+            println!("{:3} {velocity:3} {:6.1} {:6.1} {centroid:9.0} {:6.1}", key + 12, 20.0 * peak.log10(), 20.0 * rms(&x[..24_000]).log10(), 3.0 * t20);
         }
     }
 }
@@ -45,12 +45,12 @@ fn phrase() -> Vec<u8> {
     };
     for (velocity, pedal) in [(0.35, 0.0), (0.65, 1.0), (0.95, 1.0)] {
         e.set_sustain(pedal, &p);
-        for key in [15, 27, 34, 39, 43, 46, 51, 55, 63, 75] {
+        for key in [24, 36, 43, 48, 52, 55, 60, 64, 72, 84] {
             e.strike(key, velocity, &p);
             play(&mut e, 0.22);
             e.release(key, &p);
         }
-        for key in [15, 39, 43, 46, 51] {
+        for key in [24, 48, 52, 55, 60] {
             e.strike(key, velocity, &p);
         }
         play(&mut e, 2.5);
