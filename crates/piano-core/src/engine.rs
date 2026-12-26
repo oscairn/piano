@@ -3,7 +3,7 @@
 //! the voice limit.
 
 use crate::eq::{Eq, Settings};
-use crate::math::{cos, exp, exp2f, gain, powf, sin};
+use crate::math::{cos, exp, exp2f, gain, ln, powf, sin};
 use crate::model::{Damper, Model, BOARD_MODES};
 use crate::modes::{fold, retune, Lane, State, Sum, Turn, LANES};
 use crate::sampled::{AnySource, AnyTables, SampleBank, SampleTables, Sampled, SourceKind};
@@ -20,6 +20,13 @@ const OPEN_GROUPS: usize = KEYS + LONG_KEYS;
 const BOARD_GROUPS: usize = BOARD_MODES / LANES;
 /// How strongly the bridge moves another key's strings, a second.
 const BRIDGE: f64 = 0.55;
+/// The duplex scale: the lengths beyond the bridge of the keys from here up, one mode each, tuned to a partial
+/// of the key's own: the fourth, then the third and the second as the strings get shorter. No damper reaches them.
+const DUPLEX_FROM: usize = KEYS - 40;
+const DUPLEX_GROUPS: usize = (KEYS - DUPLEX_FROM) / LANES;
+const DUPLEX_DECAY: f64 = 1.2;
+/// How strongly the bridge moves them, a second.
+const DUPLEX: f64 = 4.5;
 /// The soundboard's resonances against the sound that leaves it directly.
 const BOARD: f32 = 0.5;
 /// Lighter soundboard coloration for hybrid models whose recordings already carry a body.
@@ -37,6 +44,29 @@ const SEED: u32 = 0x9e37_79b9;
 /// The hammer's speed at velocities 0 and 1, m/s.
 const SLOWEST: f32 = 0.28;
 const FASTEST: f32 = 5.5;
+
+/// What a closed lid does, in dB: to the board's lowest and highest resonances, and to the high shelf.
+const LID_LOW: f32 = 1.5;
+const LID_HIGH: f32 = -6.0;
+const LID_SHELF: f32 = -8.0;
+
+/// A place to listen from, against the player's: dB for the board's lowest and highest resonances, the strings' direct
+/// sound and the high shelf; the stereo width; and how much longer the board is heard to ring, which is the room.
+struct Mic {
+    low: f32,
+    high: f32,
+    direct: f32,
+    shelf: f32,
+    width: f32,
+    tail: f32,
+}
+/// Player, close, stage, room. Chosen values, not measured ones.
+const MICS: [Mic; 4] = [
+    Mic { low: 0.0, high: 0.0, direct: 0.0, shelf: 0.0, width: 1.0, tail: 1.0 },
+    Mic { low: -3.0, high: 2.0, direct: 1.0, shelf: 2.0, width: 1.25, tail: 0.8 },
+    Mic { low: 1.5, high: 0.0, direct: -3.0, shelf: -2.0, width: 0.7, tail: 1.5 },
+    Mic { low: 4.0, high: 1.0, direct: -8.0, shelf: -5.0, width: 0.5, tail: 2.5 },
+];
 
 /// The parameters, as a player sees them. Ratios are 1 at the model's own value, decibels 0; -60 dB is off.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,6 +88,10 @@ pub struct Params {
     pub board_db: f32,
     pub board_decay: f32,
     pub width: f32,
+    /// 0 (closed) to 1 (full stick, the model's own).
+    pub lid: f32,
+    /// Where it is heard from: 0 the player, 1 close, 2 the stage, 3 the room.
+    pub mic: usize,
     pub pedal_resonance_db: f32,
     /// Where the pedal half lifts the dampers, against the model's place: -0.5 to 0.5.
     pub half_pedal: f32,
@@ -89,6 +123,8 @@ impl Default for Params {
             board_db: 0.0,
             board_decay: 1.0,
             width: 1.0,
+            lid: 1.0,
+            mic: 0,
             pedal_resonance_db: 0.0,
             half_pedal: 0.0,
             soft_depth: 1.0,
@@ -118,12 +154,15 @@ struct BoardGroup {
     loss: Lane,
     left: Lane,
     right: Lane,
+    /// From 0 at the board's lowest resonance to 1 at its highest, in octaves.
+    height: Lane,
 }
 
 /// A model worked out for a sample rate, off the audio thread.
 pub struct Prepared<S: Source> {
     notes: S::Tables,
     open: [Open; OPEN_GROUPS],
+    duplex: [Open; DUPLEX_GROUPS],
     board: [BoardGroup; BOARD_GROUPS],
     stretch: [f32; KEYS],
     /// What a damper that lies on the strings takes off a sample.
@@ -175,9 +214,28 @@ fn prepare_with<S: Source>(model: &Model, rate: f64, notes: S::Tables, sympathet
             }
         }
     }
+    let mut duplex = [Open::default(); DUPLEX_GROUPS];
+    if sympathetic {
+        for key in DUPLEX_FROM..KEYS {
+            let partial = [4, 3, 2][(key - DUPLEX_FROM) * 3 / (KEYS - DUPLEX_FROM)];
+            let hz = partial_hz(model, key, partial);
+            if hz > 0.42 * rate {
+                continue;
+            }
+            let (d, i) = (&mut duplex[(key - DUPLEX_FROM) / LANES], (key - DUPLEX_FROM) % LANES);
+            let (angle, radius) = (TAU * hz * dt, exp(-3.0 * LN_10 * dt / DUPLEX_DECAY));
+            d.angle[i] = angle as f32;
+            d.turn.c[i] = (radius * cos(angle)) as f32;
+            d.turn.s[i] = (radius * sin(angle)) as f32;
+            d.push[i] = (DUPLEX * dt) as f32;
+        }
+    }
     let mut board = [BoardGroup::default(); BOARD_GROUPS];
     if board_scale > 0.0 {
-        for (n, m) in model.board.modes[..model.board.len].iter().enumerate() {
+        let modes = &model.board.modes[..model.board.len];
+        let (lowest, highest) = modes.iter().fold((f32::MAX, 0.0f32), |(l, h), m| (l.min(m.hz), h.max(m.hz)));
+        let span = ln(f64::from(highest / lowest)).max(1.0e-6);
+        for (n, m) in modes.iter().enumerate() {
             let angle = TAU * f64::from(m.hz) * dt;
             if f64::from(m.hz) > 0.42 * rate {
                 continue;
@@ -188,11 +246,13 @@ fn prepare_with<S: Source>(model: &Model, rate: f64, notes: S::Tables, sympathet
             b.loss[i] = (3.0 * LN_10 * dt / f64::from(m.decay)) as f32;
             b.left[i] = m.left;
             b.right[i] = m.right;
+            b.height[i] = (ln(f64::from(m.hz / lowest)) / span) as f32;
         }
     }
     Box::new(Prepared {
         notes,
         open,
+        duplex,
         board,
         stretch,
         damping,
@@ -256,7 +316,12 @@ const MID: usize = 6;
 const MID_HZ: usize = 7;
 const HIGH: usize = 8;
 const PEDAL: usize = 9;
-const GLIDING: usize = 10;
+/// Lid and microphones: the board's lowest and highest resonances, the direct sound, and the board's longer ring.
+const BODY_LOW: usize = 10;
+const BODY_HIGH: usize = 11;
+const DIRECT: usize = 12;
+const TAIL: usize = 13;
+const GLIDING: usize = 14;
 
 pub(crate) fn next_random(mut x: u32) -> u32 {
     x ^= x << 13;
@@ -280,6 +345,9 @@ pub struct Engine<S: Source = Modeled> {
     open_turn: [Turn; OPEN_GROUPS],
     /// A bit a group that sounds.
     open_live: u128,
+    duplex: [State; DUPLEX_GROUPS],
+    duplex_turn: [Turn; DUPLEX_GROUPS],
+    duplex_live: bool,
     /// The fine tuning and stretch the open strings have.
     tuned: (f32, f32),
     board: [State; BOARD_GROUPS],
@@ -343,6 +411,9 @@ impl<S: Source> Engine<S> {
             open: [State::default(); OPEN_GROUPS],
             open_turn: [Turn::default(); OPEN_GROUPS],
             open_live: 0,
+            duplex: [State::default(); DUPLEX_GROUPS],
+            duplex_turn: [Turn::default(); DUPLEX_GROUPS],
+            duplex_live: false,
             tuned: (0.0, 0.0),
             board: [State::default(); BOARD_GROUPS],
             board_live: false,
@@ -371,6 +442,8 @@ impl<S: Source> Engine<S> {
         self.key_lift = [0.0; KEYS];
         self.open = [State::default(); OPEN_GROUPS];
         self.open_live = 0;
+        self.duplex = [State::default(); DUPLEX_GROUPS];
+        self.duplex_live = false;
         self.board = [State::default(); BOARD_GROUPS];
         self.board_live = false;
         self.eq = Eq::new(self.model.rate);
@@ -411,6 +484,8 @@ impl<S: Source> Engine<S> {
             if !self.model.sympathetic {
                 self.open = [State::default(); OPEN_GROUPS];
                 self.open_live = 0;
+                self.duplex = [State::default(); DUPLEX_GROUPS];
+                self.duplex_live = false;
             }
             if self.model.board_scale == 0.0 {
                 self.board = [State::default(); BOARD_GROUPS];
@@ -630,11 +705,16 @@ impl<S: Source> Engine<S> {
         to[RESONANCE] = gain(p.resonance_db);
         to[PEDAL_RESONANCE] = gain(p.pedal_resonance_db);
         to[BOARD_LEVEL] = gain(p.board_db);
-        to[WIDTH] = p.width;
+        let (mic, shut) = (&MICS[p.mic.min(MICS.len() - 1)], 1.0 - p.lid.clamp(0.0, 1.0));
+        to[WIDTH] = p.width * mic.width;
+        to[BODY_LOW] = gain(mic.low + LID_LOW * shut);
+        to[BODY_HIGH] = gain(mic.high + LID_HIGH * shut);
+        to[DIRECT] = gain(mic.direct);
+        to[TAIL] = mic.tail;
         to[LOW] = p.low_db - 6.0 * p.tone;
         to[MID] = p.mid_db;
         to[MID_HZ] = p.mid_hz;
-        to[HIGH] = p.high_db + 6.0 * p.tone;
+        to[HIGH] = p.high_db + 6.0 * p.tone + mic.shelf + LID_SHELF * shut;
         to[PEDAL] = self.pedal_lift(p);
         if self.is_silent() {
             self.glide = to;
@@ -733,7 +813,7 @@ impl<S: Source> Engine<S> {
         if self.model.sympathetic {
             self.answer(p, &damping, &key_active, pedal, bridge, left, right);
         }
-        self.board(p, bridge, knock, left, right, was[BOARD_LEVEL]);
+        self.board(p, bridge, knock, left, right, &was);
 
         let g = self.glide;
         self.eq.run(Settings { low_db: g[LOW], mid_db: g[MID], mid_hz: g[MID_HZ], high_db: g[HIGH] }, left, right);
@@ -750,7 +830,7 @@ impl<S: Source> Engine<S> {
             self.change_model();
             self.enter = true;
         }
-        self.idle = !any && self.open_live == 0 && !self.board_live && self.damper_noise + self.pedal_noise == 0.0;
+        self.idle = !any && self.open_live == 0 && !self.duplex_live && !self.board_live && self.damper_noise + self.pedal_noise == 0.0;
         if self.idle {
             // As a new instrument: what is played next sounds the same however long this one has played.
             self.enter = false;
@@ -759,7 +839,8 @@ impl<S: Source> Engine<S> {
         }
     }
 
-    /// The open strings answer the notes at the bridge; what they sound joins it, but never drives them again.
+    /// The open strings and the duplex scale answer the notes at the bridge; what they sound joins it, but never drives
+    /// them again.
     #[allow(clippy::too_many_arguments)]
     fn answer(&mut self, p: &Params, damping: &[f32; KEYS], key_active: &[bool; KEYS], pedal: f32, bridge: &mut [f32], left: &mut [f32], right: &mut [f32]) {
         let level = self.glide[RESONANCE] * (1.0 + (self.glide[PEDAL_RESONANCE] - 1.0) * pedal);
@@ -772,6 +853,11 @@ impl<S: Source> Engine<S> {
                     for i in 0..LANES {
                         (turn.c[i], turn.s[i]) = retune(o.turn.c[i], o.turn.s[i], o.angle[i], ratio);
                     }
+                }
+                if key >= DUPLEX_FROM {
+                    let (g, i) = ((key - DUPLEX_FROM) / LANES, (key - DUPLEX_FROM) % LANES);
+                    let (o, turn) = (&self.model.duplex[g], &mut self.duplex_turn[g]);
+                    (turn.c[i], turn.s[i]) = retune(o.turn.c[i], o.turn.s[i], o.angle[i], ratio);
                 }
             }
             self.tuned = tuning;
@@ -810,6 +896,19 @@ impl<S: Source> Engine<S> {
                 }
             }
         }
+        let mut shimmer = [[0.0; 4]; CHUNK];
+        let shimmer = &mut shimmer[..n];
+        if driven || self.duplex_live {
+            self.duplex_live = false;
+            for (g, state) in self.duplex.iter_mut().enumerate() {
+                state.answer(&self.duplex_turn[g], 1.0, &self.model.duplex[g].push, bridge, shimmer);
+                if state.peak() < REST {
+                    *state = State::default();
+                } else {
+                    self.duplex_live = true;
+                }
+            }
+        }
         if self.open_live != 0 {
             for i in 0..n {
                 let (low, high) = (fold(&sum[0][i]) * level, fold(&sum[1][i]) * level);
@@ -818,10 +917,18 @@ impl<S: Source> Engine<S> {
                 right[i] += 0.8 * low + 1.2 * high;
             }
         }
+        if self.duplex_live {
+            for i in 0..n {
+                let x = fold(&shimmer[i]) * self.glide[RESONANCE];
+                bridge[i] += x;
+                left[i] += 0.8 * x;
+                right[i] += 1.2 * x;
+            }
+        }
     }
 
     /// The soundboard rings with the bridge, the hammers' blows and the mechanism's noises.
-    fn board(&mut self, p: &Params, bridge: &mut [f32], knock: &[f32], left: &mut [f32], right: &mut [f32], was: f32) {
+    fn board(&mut self, p: &Params, bridge: &mut [f32], knock: &[f32], left: &mut [f32], right: &mut [f32], was: &[f32; GLIDING]) {
         let blow = self.model.knock * gain(p.knock_db);
         for (x, k) in bridge.iter_mut().zip(knock) {
             *x += k * blow;
@@ -854,10 +961,14 @@ impl<S: Source> Engine<S> {
         let mut sums: [[Sum; CHUNK]; 2] = [[[0.0; 4]; CHUNK]; 2];
         let [to_left, to_right] = &mut sums;
         self.board_live = false;
+        let g = self.glide;
         for (state, b) in self.board.iter_mut().zip(&self.model.board) {
-            let (mut radius, mut push) = ([0.0; LANES], [0.0; LANES]);
+            let (mut radius, mut push, mut to_l, mut to_r) = ([0.0; LANES], [0.0; LANES], b.left, b.right);
             for i in 0..LANES {
-                let x = b.loss[i] / p.board_decay;
+                let weight = g[BODY_LOW] + (g[BODY_HIGH] - g[BODY_LOW]) * b.height[i];
+                to_l[i] *= weight;
+                to_r[i] *= weight;
+                let x = b.loss[i] / (p.board_decay * g[TAIL]);
                 radius[i] = 1.0 - x + 0.5 * x * x;
                 // At its own frequency a mode then rises to the level of what drives it.
                 push[i] = 2.0 * x;
@@ -870,8 +981,8 @@ impl<S: Source> Engine<S> {
                     s.v[j] += push[j] * bridge[i];
                 }
                 for j in 0..4 {
-                    to_left[i][j] += s.w[j] * b.left[j] + s.w[j + 4] * b.left[j + 4];
-                    to_right[i][j] += s.w[j] * b.right[j] + s.w[j + 4] * b.right[j + 4];
+                    to_left[i][j] += s.w[j] * to_l[j] + s.w[j + 4] * to_l[j + 4];
+                    to_right[i][j] += s.w[j] * to_r[j] + s.w[j + 4] * to_r[j + 4];
                 }
             }
             if s.peak() < REST {
@@ -882,11 +993,75 @@ impl<S: Source> Engine<S> {
             *state = s;
         }
         let board_scale = self.model.board_scale;
-        let slope = (self.glide[BOARD_LEVEL] - was) / n as f32;
+        let slope = |of: usize| (g[of] - was[of]) / n as f32;
+        let (level_slope, direct_slope) = (slope(BOARD_LEVEL), slope(DIRECT));
         for i in 0..n {
-            let level = board_scale * (was + slope * (i + 1) as f32);
-            left[i] += fold(&to_left[i]) * level;
-            right[i] += fold(&to_right[i]) * level;
+            let at = (i + 1) as f32;
+            let level = board_scale * (was[BOARD_LEVEL] + level_slope * at);
+            let direct = was[DIRECT] + direct_slope * at;
+            left[i] = left[i] * direct + fold(&to_left[i]) * level;
+            right[i] = right[i] * direct + fold(&to_right[i]) * level;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The duplex scale alone after a note was struck and ended: one second at a time.
+    fn shimmer(key: usize, rate: f64, p: &Params) -> Vec<Vec<f32>> {
+        let mut model = prepare(&Model::oscairn(), rate);
+        model.open = [Open::default(); OPEN_GROUPS];
+        let mut e = Engine::new(model);
+        let second = |e: &mut Engine, seconds: f64| {
+            let n = (seconds * rate) as usize;
+            let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+            e.render(p, &mut l, &mut r, |_, _| {});
+            r
+        };
+        e.strike(key, 0.9, p);
+        let played = second(&mut e, 0.2);
+        e.choke(key);
+        second(&mut e, 0.1);
+        let mut out = vec![played];
+        out.extend((0..5).map(|_| second(&mut e, 1.0)));
+        assert!(e.is_silent(), "key {key} at {rate} rings on");
+        out
+    }
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|x| x * x).sum::<f32>() / x.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn the_duplex_scale_rings_on_after_a_treble_note_and_dies_away() {
+        let p = Params { board_db: -60.0, ..Params::default() };
+        for rate in [22_050.0, 48_000.0, 192_000.0] {
+            for key in [48, 50, 55, 60, 65, 70, 75, 80, 87] {
+                let out = shimmer(key, rate, &p);
+                assert!(out.iter().flatten().all(|x| x.is_finite() && x.abs() < 1.0));
+                let (played, ring) = (rms(&out[0]), rms(&out[1][..rate as usize / 10]));
+                assert!(ring > 3.0e-3 * played && ring < 0.2 * played, "key {key} at {rate}: {ring} of {played}");
+                assert!(rms(&out[2]) < 0.05 * rms(&out[1]), "key {key} at {rate} does not die away");
+            }
+        }
+        // It is resonance: the parameter that turns that off turns this off.
+        assert_eq!(rms(&shimmer(70, 48_000.0, &Params { resonance_db: -60.0, ..p })[1]), 0.0);
+    }
+
+    #[test]
+    fn a_duplex_string_sounds_its_own_pitch() {
+        let mut e = Engine::new(prepare(&Model::oscairn(), 48_000.0));
+        let p = Params { stretch: 0.0, ..Params::default() };
+        e.strike(39, 0.5, &p);
+        e.render(&p, &mut [0.0; 64], &mut [0.0; 64], |_, _| {});
+        for (key, partial) in [(48, 4), (62, 3), (87, 2)] {
+            let turn = &e.duplex_turn[(key - DUPLEX_FROM) / LANES];
+            let i = (key - DUPLEX_FROM) % LANES;
+            let hz = f64::from(turn.s[i].atan2(turn.c[i])) * 48_000.0 / TAU;
+            let should = partial_hz(&Model::oscairn(), key, partial);
+            assert!((hz / should - 1.0).abs() < 1.0e-4, "key {key}: {hz} Hz, not {should}");
+            assert!(turn.c[i].hypot(turn.s[i]) < 1.0);
         }
     }
 }

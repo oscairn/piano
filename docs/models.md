@@ -8,6 +8,9 @@ The built-in model is **Oscairn**: a neutral grand, no one instrument. It is com
 package, sample or download, and it plays whenever a chosen model is not installed. Hammers and strings are in the range
 of published measurements of grand pianos; its levels and its soundboard are chosen for an even sound, not measured.
 
+The phantom partials of loud bass notes and the duplex scale are the instrument's own, worked out from a model's strings;
+a document has no field for them. Modeled pianos have both, hybrid ones the duplex scale, sampled ones neither.
+
 ## Choosing a model
 
 - The host hands the choice over through `oscairn.item-choice/draft-1`, picker `model`, type

@@ -257,6 +257,76 @@ fn a_damper_and_the_pedal_can_be_heard() {
     assert!(noise(p, false) > 1.5 * noise(Params { damper_noise_db: -60.0, ..p }, false));
 }
 
+/// What the soundboard alone gives, in stereo: the piano with it less the piano without.
+fn board_alone(p: Params, key: usize) -> (Vec<f32>, Vec<f32>) {
+    let play = |p: Params| Rig::with(p).strike(key, 0.8).stereo(0.6);
+    let (with, without) = (play(p), play(Params { board_db: -60.0, ..p }));
+    let less = |a: Vec<f32>, b: Vec<f32>| a.iter().zip(&b).map(|(a, b)| a - b).collect();
+    (less(with.0, without.0), less(with.1, without.1))
+}
+
+#[test]
+fn the_lid_takes_the_top_off_the_board_and_fills_its_bottom() {
+    let p = Params::default();
+    let board = |lid: f32| board_alone(Params { lid, ..p }, 15).0;
+    let (closed, half, open) = (board(0.0), board(0.5), board(1.0));
+    let change = |x: &[f32], n: usize| {
+        let near = hz(15) * n as f64;
+        db(tone(x, near) / tone(&open, near))
+    };
+    // Below the shelf's reach, the weights alone: C2's fundamental, and its partials near 1 kHz.
+    assert!(change(&closed, 1) > 0.5 && change(&closed, 15) < -2.0, "{} {}", change(&closed, 1), change(&closed, 15));
+    assert!((change(&closed, 1)..0.0).is_empty() && change(&half, 1) > 0.2 && change(&half, 1) < change(&closed, 1));
+
+    // The shelf, on the strings' own sound.
+    let shine = |lid: f32| {
+        let x = Rig::with(Params { lid, ..Rig::strings_only() }).strike(87, 0.9).mono(0.1);
+        rms(&x)
+    };
+    let (closed, half, open) = (db(shine(0.0) / shine(1.0)), db(shine(0.5) / shine(1.0)), 0.0);
+    assert!(closed < half - 1.5 && half < open - 1.5 && closed > -9.0, "{closed} {half}");
+}
+
+#[test]
+fn the_microphones_change_balance_width_and_tail() {
+    let play = |mic: usize| {
+        // Without resonance, whose ring would hide the board's.
+        let p = Params { mic, resonance_db: -60.0, ..Params::default() };
+        let mut e = Rig::with(p);
+        let (l, r) = e.strike(63, 0.9).stereo(0.3);
+        let side: Vec<f32> = l.iter().zip(&r).map(|(l, r)| l - r).collect();
+        let mid: Vec<f32> = l.iter().zip(&r).map(|(l, r)| l + r).collect();
+        let bright = Rig::with(Params { mic, ..Rig::strings_only() }).strike(87, 0.9).mono(0.1);
+        // The board after the note's end: how much is left 80 ms later.
+        e.e.choke(63);
+        e.stereo(0.01);
+        let (first, _) = e.stereo(0.02);
+        e.stereo(0.06);
+        let (later, _) = e.stereo(0.02);
+        (rms(&side) / rms(&mid), rms(&bright), rms(&later) / rms(&first))
+    };
+    let [player, close, stage, room] = [0, 1, 2, 3].map(play);
+    assert!(close.0 > player.0 && player.0 > stage.0 && stage.0 > room.0, "width");
+    assert!(close.1 > player.1 && player.1 > stage.1 && stage.1 > room.1, "brightness");
+    assert!(room.2 > stage.2 && stage.2 > player.2 && player.2 > close.2, "tail");
+}
+
+#[test]
+fn lid_and_microphones_leave_the_strings_alone() {
+    // C3's fundamental lies under the shelf: its pitch and decay are the same wherever it is heard from.
+    let play = |lid: f32, mic: usize| {
+        let mut e = Rig::with(Params { lid, mic, ..Rig::strings_only() });
+        e.strike(C3, 0.6).stereo(0.2);
+        let (early, late) = (e.mono(0.5), e.mono(0.5));
+        (tone(&late, hz(C3)) / tone(&early, hz(C3)), tone(&early, hz(C3) * 1.003) / tone(&early, hz(C3)))
+    };
+    let plain = play(1.0, 0);
+    for (lid, mic) in [(0.0, 0), (1.0, 1), (0.5, 2), (0.0, 3)] {
+        let now = play(lid, mic);
+        assert!((now.0 / plain.0 - 1.0).abs() < 1.0e-3 && (now.1 / plain.1 - 1.0).abs() < 1.0e-3, "{now:?} {plain:?}");
+    }
+}
+
 #[test]
 fn it_falls_silent_exactly_and_says_so() {
     let mut e = Rig::new();
@@ -383,6 +453,8 @@ fn random_playing_stays_bounded() {
                     e.p.strike_point = 0.5 + random(150) as f32 / 100.0;
                     e.p.tone = random(201) as f32 / 100.0 - 1.0;
                     e.p.board_decay = 0.25 + random(300) as f32 / 100.0;
+                    e.p.lid = random(101) as f32 / 100.0;
+                    e.p.mic = random(4) as usize;
                 }
             },
         }

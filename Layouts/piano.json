@@ -44,7 +44,9 @@
       "elements": [
         {"element": "knob", "parameter": {"id": 12}, "label": "Level"},
         {"element": "knob", "parameter": {"id": 13}, "label": "Decay"},
-        {"element": "knob", "parameter": {"id": 14}}
+        {"element": "knob", "parameter": {"id": 14}},
+        {"element": "knob", "parameter": {"id": 25}},
+        {"element": "stepper", "parameter": {"id": 26}}
       ]
     },
     {

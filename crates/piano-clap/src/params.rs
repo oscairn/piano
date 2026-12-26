@@ -29,6 +29,8 @@ pub mod id {
     pub const MID: u32 = 22;
     pub const MID_HZ: u32 = 23;
     pub const HIGH: u32 = 24;
+    pub const LID: u32 = 25;
+    pub const MIC: u32 = 26;
 }
 use id::*;
 
@@ -66,6 +68,8 @@ pub const PARAMS: &[Param] = &[
     Param::new(MID, "Mid", -12.0, 12.0, 0.0).unit("dB").module("Tone").role(OSCAIRN_ROLE_MID_GAIN).priority(22),
     Param::new(MID_HZ, "Mid Frequency", 200.0, 4000.0, 1000.0).unit("Hz").module("Tone").role(OSCAIRN_ROLE_MID_FREQUENCY).priority(24),
     Param::new(HIGH, "High", -12.0, 12.0, 0.0).unit("dB").module("Tone").role(OSCAIRN_ROLE_HIGH_GAIN).priority(10),
+    percent(LID, "Lid", 0.0, 100.0, 100.0).module("Soundboard").priority(25),
+    Param::new(MIC, "Mic Position", 0.0, 3.0, 0.0).labels(&["Player", "Close", "Stage", "Room"]).module("Soundboard").priority(26),
 ];
 
 /// The values as the instrument takes them.
@@ -87,6 +91,8 @@ pub fn read(values: &Params) -> core::Params {
         board_db: at(BOARD),
         board_decay: ratio(BOARD_DECAY),
         width: ratio(WIDTH),
+        lid: ratio(LID),
+        mic: at(MIC) as usize,
         pedal_resonance_db: at(PEDAL_RESONANCE),
         half_pedal: ratio(HALF_PEDAL),
         soft_depth: ratio(SOFT_DEPTH),
