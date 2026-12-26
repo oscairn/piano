@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The instrument as a player hears it.
-use oscairn_piano_core::{prepare, Engine, Model, Params, KEYS};
+use oscairn_piano_core::{prepare, Engine, KeyBottom, MicWeight, Model, Muffler, Params, Pickup, Voicing, FIRST_KEY, KEYS, MAX_POLYPHONY};
 use std::f64::consts::TAU;
 
 const RATE: f64 = 48_000.0;
-const C3: usize = 27;
-const C4: usize = 39;
-const E4: usize = 43;
+/// The built-in model's first key.
+const A0: usize = 9;
+const C3: usize = 36;
+const C4: usize = 48;
+const E4: usize = 52;
 
 struct Rig {
     e: Engine,
@@ -19,7 +21,10 @@ impl Rig {
         Rig::with(Params::default())
     }
     fn with(p: Params) -> Rig {
-        Rig { e: Engine::new(prepare(&Model::oscairn(), RATE)), p, ended: Vec::new() }
+        Rig::of(&Model::oscairn(), p)
+    }
+    fn of(model: &Model, p: Params) -> Rig {
+        Rig { e: Engine::new(prepare(model, RATE)), p, ended: Vec::new() }
     }
     /// The parameters of a piano whose only sound is its strings': no board, no noise.
     fn strings_only() -> Params {
@@ -64,7 +69,7 @@ fn peak(x: &[f32]) -> f32 {
     x.iter().fold(0.0, |m, x| m.max(x.abs()))
 }
 fn hz(key: usize) -> f64 {
-    440.0 * 2f64.powf((key as f64 - 48.0) / 12.0)
+    440.0 * 2f64.powf((key as f64 - 57.0) / 12.0)
 }
 /// The amplitude at a frequency.
 fn tone(x: &[f32], hz: f64) -> f64 {
@@ -80,7 +85,7 @@ fn tone(x: &[f32], hz: f64) -> f64 {
 #[test]
 fn every_key_sounds_at_every_velocity_and_stays_in_range() {
     let mut e = Rig::new();
-    for key in 0..KEYS {
+    for key in A0..KEYS {
         let mut before = 0.0;
         for velocity in [0.0, 0.01, 0.25, 0.5, 0.75, 1.0] {
             e.e.reset();
@@ -98,7 +103,7 @@ fn every_key_sounds_at_every_velocity_and_stays_in_range() {
 #[test]
 fn pitch_is_right_across_the_keyboard() {
     let mut e = Rig::with(Params { stretch: 0.0, detune: 0.0, ..Rig::strings_only() });
-    for key in (12..KEYS).step_by(5) {
+    for key in (21..KEYS).step_by(5) {
         e.e.reset();
         e.strike(key, 0.5).stereo(0.05);
         let x = e.mono(0.5);
@@ -111,7 +116,7 @@ fn pitch_is_right_across_the_keyboard() {
 #[test]
 fn a_harder_blow_is_louder_and_brighter_without_steps() {
     let mut e = Rig::with(Rig::strings_only());
-    for key in [15, C4, 63] {
+    for key in [24, C4, 72] {
         let (mut loud, mut bright) = (0.0, 0.0);
         for velocity in 1..=127 {
             e.e.reset();
@@ -221,6 +226,25 @@ fn a_held_string_answers_another_note() {
 }
 
 #[test]
+fn the_open_strings_sound_the_same_in_blocks_of_any_length() {
+    let play = |block: usize| {
+        let mut rig = Rig::with(Rig::strings_only());
+        rig.sustain(1.0).strike(C3, 0.7).strike(E4, 0.5);
+        // The hammers' contact ends with a block, so let them go first.
+        rig.mono(0.1);
+        let n = (0.4 * RATE) as usize;
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        for (l, r) in l.chunks_mut(block).zip(r.chunks_mut(block)) {
+            rig.e.render(&rig.p, l, r, |_, _| {});
+        }
+        l
+    };
+    let (even, odd) = (play(64), play(37));
+    let most = even.iter().zip(&odd).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(most < 1.0e-3 * peak(&even), "{most} against {}", peak(&even));
+}
+
+#[test]
 fn the_pedal_opens_every_string() {
     let ring = |p: Params| {
         let mut e = Rig::with(p);
@@ -268,10 +292,10 @@ fn board_alone(p: Params, key: usize) -> (Vec<f32>, Vec<f32>) {
 #[test]
 fn the_lid_takes_the_top_off_the_board_and_fills_its_bottom() {
     let p = Params::default();
-    let board = |lid: f32| board_alone(Params { lid, ..p }, 15).0;
+    let board = |lid: f32| board_alone(Params { lid, ..p }, 24).0;
     let (closed, half, open) = (board(0.0), board(0.5), board(1.0));
     let change = |x: &[f32], n: usize| {
-        let near = hz(15) * n as f64;
+        let near = hz(24) * n as f64;
         db(tone(x, near) / tone(&open, near))
     };
     // Below the shelf's reach, the weights alone: C2's fundamental, and its partials near 1 kHz.
@@ -280,7 +304,7 @@ fn the_lid_takes_the_top_off_the_board_and_fills_its_bottom() {
 
     // The shelf, on the strings' own sound.
     let shine = |lid: f32| {
-        let x = Rig::with(Params { lid, ..Rig::strings_only() }).strike(87, 0.9).mono(0.1);
+        let x = Rig::with(Params { lid, ..Rig::strings_only() }).strike(96, 0.9).mono(0.1);
         rms(&x)
     };
     let (closed, half, open) = (db(shine(0.0) / shine(1.0)), db(shine(0.5) / shine(1.0)), 0.0);
@@ -293,12 +317,12 @@ fn the_microphones_change_balance_width_and_tail() {
         // Without resonance, whose ring would hide the board's.
         let p = Params { mic, resonance_db: -60.0, ..Params::default() };
         let mut e = Rig::with(p);
-        let (l, r) = e.strike(63, 0.9).stereo(0.3);
+        let (l, r) = e.strike(72, 0.9).stereo(0.3);
         let side: Vec<f32> = l.iter().zip(&r).map(|(l, r)| l - r).collect();
         let mid: Vec<f32> = l.iter().zip(&r).map(|(l, r)| l + r).collect();
-        let bright = Rig::with(Params { mic, ..Rig::strings_only() }).strike(87, 0.9).mono(0.1);
+        let bright = Rig::with(Params { mic, ..Rig::strings_only() }).strike(96, 0.9).mono(0.1);
         // The board after the note's end: how much is left 80 ms later.
-        e.e.choke(63);
+        e.e.choke(72);
         e.stereo(0.01);
         let (first, _) = e.stereo(0.02);
         e.stereo(0.06);
@@ -331,12 +355,12 @@ fn lid_and_microphones_leave_the_strings_alone() {
 fn it_falls_silent_exactly_and_says_so() {
     let mut e = Rig::new();
     assert!(e.e.is_silent());
-    for key in [0, C3, C4, E4, 87] {
+    for key in [A0, C3, C4, E4, 96] {
         e.strike(key, 1.0);
     }
     assert!(!e.e.is_silent());
     e.stereo(0.5);
-    for key in [0, C3, C4, E4, 87] {
+    for key in [A0, C3, C4, E4, 96] {
         e.release(key);
     }
     e.stereo(8.0);
@@ -374,19 +398,19 @@ fn the_voice_limit_gives_up_the_least_heard() {
     let mut e = Rig::with(Params { polyphony: 8, ..Params::default() });
     e.sustain(1.0);
     for i in 0..8 {
-        e.strike(30 + i, if i == 3 { 0.1 } else { 0.8 }).stereo(0.02);
+        e.strike(39 + i, if i == 3 { 0.1 } else { 0.8 }).stereo(0.02);
     }
-    e.release(34).release(33).stereo(0.02);
-    e.strike(60, 0.8).stereo(0.02);
-    assert_eq!(e.ended, [33], "the softest of the two no key holds");
-    e.strike(61, 0.8).stereo(0.02);
-    assert_eq!(e.ended, [33, 34]);
+    e.release(43).release(42).stereo(0.02);
+    e.strike(69, 0.8).stereo(0.02);
+    assert_eq!(e.ended, [42], "the softest of the two no key holds");
+    e.strike(70, 0.8).stereo(0.02);
+    assert_eq!(e.ended, [42, 43]);
     // A chord of new notes takes the old, not one another.
-    for key in 70..78 {
+    for key in 79..87 {
         e.strike(key, 0.5);
     }
     e.stereo(0.02);
-    assert!(e.ended.iter().all(|k| *k < 70), "{:?}", e.ended);
+    assert!(e.ended.iter().all(|k| *k < 79), "{:?}", e.ended);
     assert_eq!(e.e.voices().count(), 8);
     e.e.set_limit(3);
     e.stereo(0.02);
@@ -413,12 +437,12 @@ fn a_model_changes_while_notes_sound() {
 #[test]
 fn a_reset_piano_plays_as_a_new_one() {
     let play = |e: &mut Rig| {
-        e.sustain(0.6).strike(C4, 0.7).strike(60, 0.4).stereo(0.2);
+        e.sustain(0.6).strike(C4, 0.7).strike(69, 0.4).stereo(0.2);
         e.release(C4).stereo(0.3)
     };
     let new = play(&mut Rig::new());
     let mut used = Rig::new();
-    used.sustain(1.0).strike(10, 1.0).stereo(0.5);
+    used.sustain(1.0).strike(19, 1.0).stereo(0.5);
     used.e.set_soft(1.0);
     used.e.reset();
     assert!(used.e.is_silent());
@@ -431,6 +455,19 @@ fn a_reset_piano_plays_as_a_new_one() {
 }
 
 #[test]
+fn a_silent_piano_plays_the_same_after_an_odd_or_an_even_number_of_frames() {
+    let play = |frames: usize| {
+        let mut e = Rig::with(Rig::strings_only());
+        e.sustain(1.0).strike(C3, 0.7);
+        e.e.render(&e.p, &mut vec![0.0; frames], &mut vec![0.0; frames], |_, _| {});
+        e.release(C3).sustain(0.0).stereo(12.0);
+        assert!(e.e.is_silent());
+        e.sustain(1.0).strike(C4, 0.7).stereo(0.3)
+    };
+    assert!(play(37) == play(38));
+}
+
+#[test]
 fn random_playing_stays_bounded() {
     let mut e = Rig::new();
     let mut seed = 12345u32;
@@ -439,7 +476,7 @@ fn random_playing_stays_bounded() {
         (seed >> 8) % n
     };
     for _ in 0..4000 {
-        let key = random(88) as usize;
+        let key = A0 + random(88) as usize;
         match random(8) {
             0..=3 => drop(e.strike(key, random(128) as f32 / 127.0)),
             4 | 5 => drop(e.release(key)),
@@ -473,7 +510,7 @@ fn it_plays_at_other_sample_rates() {
     for rate in [22_050.0, 44_100.0, 96_000.0, 192_000.0] {
         let p = Params::default();
         let mut e = Engine::new(prepare(&Model::oscairn(), rate));
-        for key in 0..KEYS {
+        for key in A0..KEYS {
             e.reset();
             e.strike(key, 1.0, &p);
             let (mut l, mut r) = (vec![0.0; 4096], vec![0.0; 4096]);
@@ -530,7 +567,7 @@ fn synthetic_bank() -> oscairn_piano_core::SampleBank {
 #[test]
 fn sampled_and_hybrid_models_play_multi_velocity_half_pedal_and_sympathetic_resonance() {
     use oscairn_piano_core::{prepare_any, prepare_sampled, AnySource, SourceKind};
-    const A4: usize = 48; // MIDI 69 - 21
+    const A4: usize = 57;
     let model = Model::oscairn();
     let bank = synthetic_bank();
     let p = Params::default();
@@ -592,5 +629,270 @@ fn sampled_and_hybrid_models_play_multi_velocity_half_pedal_and_sympathetic_reso
         any.strike(A4, 0.8, &p);
         any.render(&p, &mut l, &mut r, |_, _| {});
         assert!(l.iter().chain(&r).all(|x| x.is_finite()) && peak(&l) > 0.01, "kind={kind:?}");
+    }
+}
+
+/// The built-in model with every key there can be.
+fn imperial() -> Model {
+    let mut m = Model::oscairn();
+    (m.low_key, m.high_key) = (FIRST_KEY, FIRST_KEY + KEYS as u8 - 1);
+    m
+}
+
+/// How much of a sound is high.
+fn shine(x: &[f32]) -> f64 {
+    rms(&x.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>()) / rms(x)
+}
+
+#[test]
+fn a_piano_of_97_keys_plays_them_all() {
+    let model = imperial();
+    assert_eq!((model.low_key, model.high_key), (12, 108));
+    let p = Params::default();
+    for rate in [22_050.0, 48_000.0, 192_000.0] {
+        let mut e = Engine::new(prepare(&model, rate));
+        for key in 0..KEYS {
+            for velocity in [0.0, 0.5, 1.0] {
+                e.reset();
+                assert_eq!(e.strike(key, velocity, &p), key);
+                let (mut l, mut r) = (vec![0.0; 9600], vec![0.0; 9600]);
+                e.render(&p, &mut l, &mut r, |_, _| {});
+                assert!(l.iter().chain(&r).all(|x| x.is_finite()) && peak(&l).max(peak(&r)) < 0.8, "key {key} at {velocity}, {rate} Hz");
+                assert!(rms(&l) > 1.0e-6, "key {key} at {velocity}, {rate} Hz is silent");
+            }
+        }
+        // Together, with every string open.
+        e.reset();
+        e.set_sustain(1.0, &p);
+        (0..KEYS).for_each(|key| assert_eq!(e.strike(key, 0.6, &p), key));
+        let (mut l, mut r) = (vec![0.0; 9600], vec![0.0; 9600]);
+        e.render(&p, &mut l, &mut r, |_, _| {});
+        assert!(l.iter().chain(&r).all(|x| x.is_finite()) && e.voices().count() == KEYS);
+        // C0 has a damper like the rest.
+        e.set_sustain(0.0, &p);
+        e.release_all(&p);
+        for _ in 0..12 {
+            let n = rate as usize;
+            e.render(&p, &mut vec![0.0; n], &mut vec![0.0; n], |_, _| {});
+        }
+        assert!(e.is_silent());
+    }
+    // The lowest string at its pitch: 16.35 Hz, by its fifth partial.
+    let mut m = model;
+    m.voicing[0].inharmonicity = Some(0.0);
+    let mut e = Rig::of(&m, Params { stretch: 0.0, detune: 0.0, ..Rig::strings_only() });
+    e.strike(0, 0.5).stereo(0.1);
+    let x = e.mono(1.0);
+    assert!(tone(&x, 5.0 * hz(0)) > 10.0 * tone(&x, 5.5 * hz(0)));
+}
+
+#[test]
+fn keys_a_model_does_not_have_are_refused_and_fall_silent() {
+    let mut e = Rig::new();
+    for key in [0, A0 - 1, KEYS, usize::MAX] {
+        assert_eq!(e.e.strike(key, 0.8, &e.p), MAX_POLYPHONY);
+        e.release(key);
+    }
+    assert_eq!(e.e.voices().count(), 0);
+    let mut short = Model::oscairn();
+    (short.low_key, short.high_key) = (36, 96);
+    // A model with fewer keys takes over from one with more, open strings ringing, and back.
+    let mut e = Rig::of(&imperial(), Params::default());
+    e.sustain(1.0).strike(0, 0.8).strike(C4, 0.8).stereo(0.3);
+    for model in [short, imperial(), Model::oscairn()] {
+        e.e.set_model(prepare(&model, RATE));
+        let (l, r) = e.stereo(0.3);
+        assert!(e.e.retired().is_some() && l.iter().chain(&r).all(|x| x.is_finite()) && rms(&l) > 1.0e-4);
+        for (key, midi) in (0..KEYS).zip(FIRST_KEY..) {
+            assert_eq!(e.e.strike(key, 0.3, &e.p) == key, (model.low_key..=model.high_key).contains(&midi));
+        }
+    }
+    e.e.release_all(&e.p);
+    e.sustain(0.0).stereo(12.0);
+    assert!(e.e.is_silent());
+}
+
+#[test]
+fn a_keys_voicing_is_its_own() {
+    let p = Params { stretch: 1.0, detune: 0.0, resonance_db: -60.0, ..Rig::strings_only() };
+    let play = |voicing: Voicing, key: usize| {
+        let mut m = Model::oscairn();
+        m.voicing[C4] = voicing;
+        let mut e = Rig::of(&m, p);
+        e.strike(key, 0.7);
+        (e.mono(0.2), {
+            e.stereo(1.0);
+            e.mono(0.5)
+        })
+    };
+    let plain = play(Voicing::NONE, C4);
+    // The key beside it stays as it was.
+    let all = Voicing { inharmonicity: Some(2.0e-3), brightness: -3.0, decay: 0.5, level: 6.0, tuning: 30.0 };
+    assert!(play(all, C4 + 1) == play(Voicing::NONE, C4 + 1) && play(all, C4) != plain);
+
+    let louder = play(Voicing { level: 6.0, ..Voicing::NONE }, C4);
+    assert!((db(rms(&louder.0) / rms(&plain.0)) - 6.0).abs() < 0.1);
+    let (dark, bright) = (play(Voicing { brightness: -3.0, ..Voicing::NONE }, C4), play(Voicing { brightness: 3.0, ..Voicing::NONE }, C4));
+    assert!(shine(&dark.0) < 0.9 * shine(&plain.0) && shine(&plain.0) < 0.9 * shine(&bright.0));
+    let short = play(Voicing { decay: 0.5, ..Voicing::NONE }, C4);
+    assert!(db(rms(&short.1) / rms(&short.0)) < db(rms(&plain.1) / rms(&plain.0)) - 3.0);
+    let at = |x: &[f32], partial: f64, b: f64, cents: f64| tone(x, partial * hz(C4) * (1.0 + b * partial * partial).sqrt() * 2f64.powf(cents / 1200.0));
+    let sharp = play(Voicing { tuning: 50.0, ..Voicing::NONE }, C4);
+    assert!(at(&sharp.1, 1.0, 0.0, 50.0) > 10.0 * at(&sharp.1, 1.0, 0.0, 0.0));
+    let stiff = play(Voicing { inharmonicity: Some(2.0e-3), ..Voicing::NONE }, C4);
+    assert!(at(&stiff.1, 4.0, 2.0e-3, 0.0) > 5.0 * at(&stiff.1, 4.0, 4.0e-4, 0.0));
+}
+
+#[test]
+fn a_model_has_its_own_phantoms_duplex_and_microphones() {
+    let play = |change: &dyn Fn(&mut Model), p: Params, key: usize| {
+        let mut m = Model::oscairn();
+        change(&mut m);
+        Rig::of(&m, p).strike(key, 1.0).mono(0.3)
+    };
+    let less = |a: &[f32], b: &[f32]| rms(&a.iter().zip(b).map(|(a, b)| a - b).collect::<Vec<_>>());
+    let p = Params { resonance_db: -60.0, ..Rig::strings_only() };
+    // What is left without phantoms is the same; twice as loud adds as much again.
+    let phantom = |db: f32| play(&|m| m.strings.phantom = db, p, A0 + 3);
+    let (off, own, twice) = (phantom(-60.0), phantom(0.0), phantom(6.0206));
+    assert!(less(&own, &off) > 1.0e-4 && (less(&twice, &off) / less(&own, &off) - 2.0).abs() < 0.01);
+
+    let p = Rig::strings_only();
+    let duplex = |level: f32, from: u8, to: u8| play(&|m| (m.strings.duplex.level, m.strings.duplex.from, m.strings.duplex.to) = (level, from, to), p, 79);
+    let (off, own, half) = (duplex(-60.0, 69, 108), duplex(0.0, 69, 108), duplex(0.0, 90, 108));
+    assert!(less(&own, &off) > 1.0e-5 && less(&half, &off) > 0.0 && less(&half, &off) < less(&own, &off));
+    // Beyond the keys there are, none is left.
+    let none = play(&|m| (m.high_key, m.strings.duplex.from) = (100, 101), p, 79);
+    assert!(none.iter().all(|x| x.is_finite()));
+
+    let stage = |low: f32| play(&|m| m.board.mics[2] = MicWeight { low, high: 0.0 }, Params { mic: 2, ..Params::default() }, C3);
+    let player = |low: f32| play(&|m| m.board.mics[2] = MicWeight { low, high: 0.0 }, Params::default(), C3);
+    assert!(less(&stage(12.0), &stage(1.5)) > 1.0e-3 && stage(1.5) == play(&|_| {}, Params { mic: 2, ..Params::default() }, C3));
+    assert!(player(12.0) == player(1.5));
+}
+
+#[test]
+fn a_muffler_is_softer_and_darker() {
+    let play = |muffler: Option<Muffler>, velocity: f32| {
+        let mut m = Model::oscairn();
+        m.hammer.muffler = muffler;
+        Rig::of(&m, Rig::strings_only()).strike(C4, velocity).mono(0.3)
+    };
+    let felt = Some(Muffler { stiffness: 0.05, loss: 0.5, width: 2.0 });
+    for velocity in [0.2, 0.6, 1.0] {
+        let (open, muffled) = (play(None, velocity), play(felt, velocity));
+        assert!(rms(&muffled) < rms(&open) && rms(&muffled) > 0.05 * rms(&open), "at {velocity}: {} of {}", rms(&muffled), rms(&open));
+        assert!(shine(&muffled) < 0.8 * shine(&open), "at {velocity}: {} of {}", shine(&muffled), shine(&open));
+    }
+    // Every key plays through the softest and widest strip.
+    let mut m = imperial();
+    m.hammer.muffler = Some(Muffler { stiffness: 0.001, loss: 0.9, width: 10.0 });
+    let mut e = Rig::of(&m, Params::default());
+    for key in 0..KEYS {
+        e.e.reset();
+        let x = e.strike(key, 1.0).mono(0.1);
+        assert!(x.iter().all(|x| x.is_finite()) && peak(&x) < 0.8 && rms(&x) > 1.0e-7, "key {key}");
+    }
+}
+
+#[test]
+fn pickups_hear_the_strings_without_the_board() {
+    let play = |pickup: Option<Pickup>, p: Params| {
+        let mut m = Model::oscairn();
+        m.pickup = pickup;
+        Rig::of(&m, p).strike(A0 + 6, 0.8).mono(0.5)
+    };
+    let (air, dry) = (Params::default(), Params { board_db: -60.0, ..Params::default() });
+    let only = |blend: f32| Some(Pickup { blend, level: 0.0 });
+    // The pickups alone have no board left to turn down; no blend is no pickup.
+    let (with, without) = (play(only(1.0), air), play(only(1.0), dry));
+    assert!(with == without, "the board is heard");
+    assert!(play(None, air) != play(None, dry) && play(only(0.0), air) == play(None, air));
+    // A low fundamental, which a soundboard hardly gives off, is there at the bridge.
+    let low = |x: &[f32]| tone(x, hz(A0 + 6)) / rms(x);
+    let (acoustic, half, electric) = (play(None, dry), play(only(0.5), dry), play(only(1.0), dry));
+    assert!(low(&electric) > 1.5 * low(&acoustic) && low(&half) > low(&acoustic), "{} {} {}", low(&acoustic), low(&half), low(&electric));
+    let louder = play(Some(Pickup { blend: 1.0, level: 6.0 }), Params { knock_db: -60.0, ..dry });
+    assert!(rms(&louder) > 1.5 * rms(&electric));
+}
+
+#[test]
+fn the_key_bottom_is_as_loud_as_the_key_is_fast() {
+    let thump = |velocity: f32, seconds: f64| {
+        let play = |key_bottom: Option<KeyBottom>| {
+            let mut m = Model::oscairn();
+            m.key_bottom = key_bottom;
+            let mut e = Rig::of(&m, Params::default());
+            e.strike(C4, velocity).stereo(seconds);
+            e.mono(0.1)
+        };
+        let (with, without) = (play(Some(KeyBottom { level: -20.0, hz: 90.0, decay: 0.08 })), play(None));
+        rms(&with.iter().zip(&without).map(|(a, b)| a - b).collect::<Vec<_>>())
+    };
+    let (soft, loud) = (thump(0.2, 0.0), thump(1.0, 0.0));
+    assert!(soft > 1.0e-5 && loud > 3.0 * soft, "{soft} {loud}");
+    assert!(thump(1.0, 1.0) < 0.01 * loud, "it does not die away");
+    // The instrument still falls silent.
+    let mut m = Model::oscairn();
+    m.key_bottom = Some(KeyBottom { level: 0.0, hz: 20.0, decay: 1.0 });
+    let mut e = Rig::of(&m, Params::default());
+    e.strike(C4, 1.0).stereo(0.1);
+    e.release(C4).stereo(10.0);
+    assert!(e.e.is_silent());
+}
+
+/// A burst of noise 50 ms long over every key, as the onset of a hybrid piano.
+fn burst() -> oscairn_piano_core::SampleBank {
+    use oscairn_sample_playback::SampleView;
+    let mut seed = 1u32;
+    let pcm: Vec<i16> = (0..2400)
+        .map(|i| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (f64::from((seed >> 16) as i16) * 0.3 * (1.0 - f64::from(i) / 2400.0).powi(3)) as i16
+        })
+        .collect();
+    let mut bank = synthetic_bank();
+    bank.samples = vec![SampleView::whole(&pcm, 1, RATE as f32).unwrap()];
+    bank.regions.truncate(1);
+    bank.regions[0].root = 60;
+    (bank.regions[0].key_lo, bank.regions[0].vel_hi, bank.regions[0].sample) = (12, 127, 0);
+    bank
+}
+
+#[test]
+fn a_recorded_onset_is_heard_over_the_strings_and_moves_nothing() {
+    use oscairn_piano_core::{prepare_any, AnySource, SourceKind};
+    let play = |kind: SourceKind, strikes: usize| {
+        let p = Params::default();
+        let bank = (kind == SourceKind::Onset).then(burst);
+        let mut e = Engine::<AnySource>::new(prepare_any(&Model::oscairn(), kind, bank, RATE));
+        // Every string open: what drove the bridge would ring on in them.
+        e.set_sustain(1.0, &p);
+        let mut out = Vec::new();
+        for _ in 0..strikes {
+            e.strike(C4, 0.8, &p);
+            let (mut l, mut r) = (vec![0.0; 960], vec![0.0; 960]);
+            e.render(&p, &mut l, &mut r, |_, _| {});
+            out.extend(l);
+        }
+        let (mut l, mut r) = (vec![0.0; 9600], vec![0.0; 9600]);
+        e.render(&p, &mut l, &mut r, |_, _| {});
+        out.extend(l);
+        out
+    };
+    for strikes in [1, 5] {
+        let (with, without) = (play(SourceKind::Onset, strikes), play(SourceKind::Modeled, strikes));
+        let onset: Vec<f32> = with.iter().zip(&without).map(|(a, b)| a - b).collect();
+        assert!(rms(&onset[..960]) > 1.0e-3, "no onset is heard");
+        assert!(peak(&onset[960 * strikes + 2400..]) < 1.0e-5, "it goes on after its 50 ms");
+        // The strings are the modeled ones, not a recording's.
+        assert!(rms(&without) > 1.0e-3 && rms(&with[with.len() - 4800..]) > 1.0e-3);
+    }
+    // Struck twice within 20 ms, the first onset is not cut short: the second adds to it.
+    let (once, twice) = (play(SourceKind::Onset, 1), play(SourceKind::Onset, 2));
+    let (plain1, plain2) = (play(SourceKind::Modeled, 1), play(SourceKind::Modeled, 2));
+    for i in (960..1920).step_by(37) {
+        let (first, second) = (once[i] - plain1[i], once[i - 960] - plain1[i - 960]);
+        assert!((twice[i] - plain2[i] - first - second).abs() < 1.0e-4, "at {i}");
     }
 }

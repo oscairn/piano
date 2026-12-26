@@ -1,0 +1,31 @@
+{
+  "format": "org.oscairn.piano.model",
+  "version": 1,
+  "info": { "id": "com.example.piano.small-upright", "name": "Small Upright" },
+  "source": "modeled",
+  "level": [[21, 0.0], [108, 3.0]],
+  "tuning": { "stretch": [[21, -20.0], [60, 0.0], [108, 30.0]] },
+  "hammer": {
+    "mass": [[21, 0.008], [108, 0.0016]],
+    "stiffness": [[21, 3e8], [60, 5e9], [108, 3e12]],
+    "exponent": [[21, 2.2], [108, 3.1]],
+    "loss": 0.3,
+    "strikePoint": [[21, 0.12], [108, 0.07]],
+    "knock": 2.0
+  },
+  "strings": {
+    "partials": 64,
+    "mass": [[21, 0.09], [60, 0.0035], [108, 0.0002]],
+    "inharmonicity": [[21, 0.0008], [40, 0.0004], [108, 0.02]],
+    "decay": [[21, 16.0], [60, 9.0], [108, 0.7]],
+    "highLoss": 0.035,
+    "detune": [[21, 0.4], [108, 2.5]]
+  },
+  "damper": { "start": 0.35, "end": 0.75, "curve": 2.0, "highestDamped": 88, "time": [[21, 0.5], [88, 0.1]] },
+  "soundboard": {
+    "modes": [
+      { "hz": 95.0, "decay": 0.4, "left": 1.0, "right": 0.8 },
+      { "hz": 142.0, "decay": 0.35, "left": -0.7, "right": 0.9 }
+    ]
+  }
+}

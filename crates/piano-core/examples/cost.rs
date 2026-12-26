@@ -38,13 +38,13 @@ fn run(e: &mut Engine, p: &Params, case: &Case, measure: bool) -> f64 {
     e.set_sustain(case.pedal, p);
     play(e, p, 20);
     for n in 0..case.sounding {
-        e.strike(12 + n, 0.8, p);
+        e.strike(21 + n, 0.8, p);
     }
     play(e, p, case.before);
     let start = Instant::now();
     if measure {
         for n in 0..case.struck {
-            e.strike(12 + 7 * n, 0.9, p);
+            e.strike(21 + 7 * n, 0.9, p);
         }
         play(e, p, case.blocks);
     }

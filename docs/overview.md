@@ -19,7 +19,7 @@ The panel has a page each for the piano as a whole, Hammer, Strings, Soundboard,
 
 ## Models
 
-The built-in model, **Oscairn**, is a neutral grand. More modeled pianos can be installed as model packages under `Items/org.oscairn.piano.model/` and chosen with the Model picker, and so can hybrid and sampled ones, which play recorded notes from Oscairn `.osp`/`.owf` assets with or without the modeled resonance; [models](models.md) describes the format. (Electric pianos live in the companion [Oscairn EP](https://oscairn.org/docs/instruments-and-effects/ep/) instrument.)
+The built-in model, **Oscairn**, is a neutral grand. More modeled pianos can be installed as model packages under `Items/org.oscairn.piano.model/` and chosen with the Model picker, and so can hybrid and sampled ones, which play recorded notes from Oscairn `.osp`/`.owf` assets with or without the modeled resonance, or recorded onsets over modeled strings. A model may have up to 97 keys, down to C0, and voice each of them; [models](models.md) describes the format. (Electric pianos live in the companion [Oscairn EP](https://oscairn.org/docs/instruments-and-effects/ep/) instrument.)
 
 ## Further reading
 

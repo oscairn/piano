@@ -7,7 +7,7 @@
       "id": "piano",
       "title": "Piano",
       "elements": [
-        {"element": "item-picker", "id": "model", "type": "org.oscairn.piano.model", "label": "Model", "none": "Oscairn", "maxVersion": 1},
+        {"element": "item-picker", "id": "model", "type": "org.oscairn.piano.model", "label": "Model", "none": "Oscairn", "maxVersion": 2},
         {"element": "knob", "parameter": {"id": 1}},
         {"element": "knob", "parameter": {"id": 20}},
         {"element": "knob", "parameter": {"id": 5}},

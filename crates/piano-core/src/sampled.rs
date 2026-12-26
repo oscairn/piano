@@ -18,6 +18,8 @@ use oscairn_sample_playback::SampleView;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceKind {
     Modeled,
+    /// Modeled strings, and over each blow the recorded onset less its partials: what the strings do not play.
+    Onset,
     Hybrid,
     Sampled,
 }
@@ -116,8 +118,7 @@ impl SampleTables {
     pub fn new(model: &Model, bank: SampleBank, rate: f64) -> SampleTables {
         let mut level = [1.0; KEYS];
         for (key, out) in level.iter_mut().enumerate() {
-            let midi = f32::from(FIRST_KEY) + key as f32;
-            *out = gain(model.level.linear(midi) as f32);
+            *out = gain(model.level_of(key) as f32);
         }
         SampleTables { bank, level, rate: rate as f32 }
     }
@@ -330,7 +331,7 @@ impl Source for Sampled {
         };
     }
 
-    fn render(&mut self, slot: usize, _key: usize, tables: &SampleTables, damping: f32, out: &mut [f32], _knock: &mut [f32]) -> bool {
+    fn render(&mut self, slot: usize, _key: usize, tables: &SampleTables, damping: f32, _unheard: f32, out: &mut [f32], _knock: &mut [f32]) -> bool {
         Self::render_slot(&mut self.slots[slot], &tables.bank, damping, out)
     }
 
@@ -406,10 +407,10 @@ impl Source for AnySource {
         }
     }
 
-    fn render(&mut self, slot: usize, key: usize, tables: &AnyTables, damping: f32, out: &mut [f32], knock: &mut [f32]) -> bool {
+    fn render(&mut self, slot: usize, key: usize, tables: &AnyTables, damping: f32, unheard: f32, out: &mut [f32], knock: &mut [f32]) -> bool {
         match (self.active[slot], tables) {
-            (SourceKind::Modeled, _) => self.modeled.render_key(key, damping, out, knock),
-            (SourceKind::Sampled | SourceKind::Hybrid, AnyTables::Sampled(t)) => self.sampled.render(slot, key, t, damping, out, knock),
+            (SourceKind::Modeled | SourceKind::Onset, _) => self.modeled.render_key(key, damping, unheard, out, knock),
+            (SourceKind::Sampled | SourceKind::Hybrid, AnyTables::Sampled(t)) => self.sampled.render(slot, key, t, damping, unheard, out, knock),
             (SourceKind::Sampled | SourceKind::Hybrid, AnyTables::Modeled(_)) => false,
         }
     }

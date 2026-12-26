@@ -11,6 +11,8 @@ extern crate alloc;
 
 mod engine;
 mod eq;
+#[cfg(feature = "std")]
+pub mod fit;
 mod math;
 mod model;
 mod modes;
@@ -19,14 +21,16 @@ mod source;
 mod strings;
 
 pub use engine::{prepare, prepare_any, prepare_sampled, Engine, Params, Prepared};
-pub use model::{Board, BoardMode, Curve, Damper, Hammer, Model, Strings, BOARD_MODES, CURVE_POINTS, PARTIALS};
+pub use model::{
+    Board, BoardMode, Curve, Damper, Duplex, Hammer, KeyBottom, MicWeight, Model, Muffler, Pickup, Strings, Voicing, BOARD_MODES, CURVE_POINTS, MICS, PARTIALS,
+};
 pub use sampled::{AnySource, AnyTables, SampleBank, SampleRegion, SampleTables, Sampled, SourceKind};
 pub use source::{Source, Strike};
 pub use strings::{Modeled, StringTables};
 
-/// The keys of the piano, A0 to C8, and the MIDI number of the first.
-pub const KEYS: usize = 88;
-pub const FIRST_KEY: u8 = 21;
+/// The keys a piano may have, C0 to C8, and the MIDI number of the first. A model has a part of them, most A0 to C8.
+pub const KEYS: usize = 97;
+pub const FIRST_KEY: u8 = 12;
 /// The most simultaneous voices across all keys (modeled uses one physical string set per key;
 /// sampled and hybrid models allocate up to this many overlapping voices).
 pub const MAX_POLYPHONY: usize = 256;

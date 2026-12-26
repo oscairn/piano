@@ -518,6 +518,89 @@ fn sampled_and_hybrid_models_load_play_and_report_assets_and_memory() {
     }
 }
 
+/// Version 2 of the documents, played through the plugin: `block` checks that nothing is allocated.
+#[test]
+fn a_model_of_97_keys_plays_down_to_c0() {
+    let folder = Folder::new("imperial");
+    let path = folder.0.join("imperial.json");
+    let text = format!(
+        r#"{{"format": "{}", "version": 2, "info": {{"id": "com.example.imperial", "name": "Imperial"}}, "source": "modeled", "lowKey": 12,
+            "voicing": [{{"key": 12, "level": 2, "brightness": -1}}], "hammer": {{"muffler": {{}}}}, "strings": {{"phantom": 3, "duplex": {{"from": 60}}}},
+            "soundboard": {{"mics": {{"stage": {{"low": 2}}}}}}, "pickup": {{"blend": 0.5}}, "keyBottom": {{}}}}"#,
+        model::FORMAT
+    );
+    std::fs::write(&path, text).unwrap();
+    let mut r = Rig::new();
+    // The built-in piano has no such key.
+    assert_eq!(r.block(&[on(1, 12, 0.8)]).2.len(), 1);
+    r.choose(MODEL_PICKER, model::FORMAT, Some(&item("com.example.imperial", &"d".repeat(64), &path))).unwrap();
+    r.block(&[]);
+    let mut ended = Vec::new();
+    for key in 12..=108 {
+        let (_, _, now) = r.block(&[on(key.into(), key, 0.8)]);
+        ended.extend(now);
+        assert!(r.blocks(4).0 > 1.0e-4, "key {key} is silent");
+    }
+    assert!(ended.is_empty(), "{ended:?}");
+    assert_eq!(r.block(&[on(200, 11, 0.8), on(201, 109, 0.8)]).2.iter().map(|n| n.id).collect::<Vec<_>>(), [200, 201]);
+    // Back to 88 keys with all 97 sounding.
+    r.choose(MODEL_PICKER, model::FORMAT, None).unwrap();
+    r.blocks(4);
+    let all: Vec<Send> = (12..=108).map(|key| off(key.into(), key)).collect();
+    r.block(&all);
+    let (_, sleeps, ended) = r.blocks(4000);
+    assert!(sleeps);
+    assert_eq!(ended.len(), 97);
+}
+
+#[test]
+fn a_recorded_onset_plays_over_modeled_strings() {
+    let folder = Folder::new("onset");
+    let burst = |frames: usize| -> Vec<i16> {
+        let mut seed = 1u32;
+        (0..frames)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (f64::from((seed >> 16) as i16) * 0.3 * (1.0 - i as f64 / frames as f64)) as i16
+            })
+            .collect()
+    };
+    let write = |name: &str, frames: usize| {
+        let ids = write_synthetic_pack(&folder.0.join(format!("{name}.osp")), &[burst(frames), burst(frames + 256)]);
+        write_synthetic_waveform(&folder.0.join(format!("{name}.owf")), &ids);
+        let path = folder.0.join(format!("{name}.json"));
+        let text = format!(
+            r#"{{"format": "{}", "version": 2, "info": {{"id": "com.example.{name}", "name": "Onset"}}, "source": "hybrid", "onset": {{"waveform": "{name}.owf"}}}}"#,
+            model::FORMAT
+        );
+        std::fs::write(&path, text).unwrap();
+        item(&format!("com.example.{name}"), &"e".repeat(64), &path)
+    };
+    let short = write("short", 2048);
+    let mut r = Rig::new();
+    r.choose(MODEL_PICKER, model::FORMAT, Some(&short)).unwrap();
+    assert_eq!(r.assets().iter().filter(|(p, _, _)| p.starts_with("sample:")).count(), 2);
+    let mut plain = Rig::new();
+    for r in [&mut r, &mut plain] {
+        r.block(&[on(1, 60, 0.8)]);
+    }
+    assert!(r.out != plain.out);
+    // The strings ring on long after the 43 ms the onset has, and the note ends as any other.
+    r.blocks(100);
+    assert!(r.blocks(10).0 > 1.0e-3);
+    r.block(&[on(2, 60, 0.9)]);
+    r.block(&[off(2, 60)]);
+    let (_, sleeps, ended) = r.blocks(3000);
+    assert!(sleeps && ended.iter().map(|n| n.id).eq([2]));
+    r.block(&[on(3, 60, 0.8)]);
+    r.choose(MODEL_PICKER, model::FORMAT, None).unwrap();
+    r.blocks(4);
+    r.h.main_thread();
+    // A whole note is no onset.
+    let said = r.choose(MODEL_PICKER, model::FORMAT, Some(&write("long", 60_160))).unwrap_err();
+    assert!(said.contains("longer than 1 s"), "{said}");
+}
+
 #[test]
 fn polyphony_256_voices_memory_and_voice_budget() {
     let folder = Folder::new("polyphony-256");
