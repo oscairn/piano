@@ -5,7 +5,7 @@
 use crate::eq::{Eq, Settings};
 use crate::math::{cos, exp, exp2f, gain, ln, powf, sin};
 use crate::model::{Damper, Model, BOARD_MODES};
-use crate::modes::{fold, retune, Lane, State, Sum, Turn, LANES};
+use crate::modes::{fold, largest, retune, Lane, State, Sum, Turn, LANES};
 use crate::sampled::{AnySource, AnyTables, SampleBank, SampleTables, Sampled, SourceKind};
 use crate::source::{Source, Strike};
 use crate::strings::{partial_hz, partial_loss, radiation, Modeled, StringTables};
@@ -36,6 +36,8 @@ const HYBRID_BOARD: f32 = 0.2;
 const KNOCK: f32 = 1.0 / 900.0;
 /// Below this (-120 dB) open strings and soundboard are at rest.
 const REST: f32 = 1.0e-6;
+/// Partials of a sounding string this far (-90 dB) below the whole piano are left out.
+const UNHEARD: f32 = 3.0e-5;
 /// Seconds: a note ended early, a damper's fall, and parameters on their way.
 const FADE: f32 = 0.003;
 const DAMPER_FALL: f32 = 0.012;
@@ -369,6 +371,8 @@ pub struct Engine<S: Source = Modeled> {
     tuned: (f32, f32),
     board: [State; BOARD_GROUPS],
     board_live: bool,
+    /// The strings' peak at the bridge in the last run.
+    loud: f32,
     eq: Eq,
     /// Pedal positions, 0 to 1.
     sustain: f32,
@@ -438,6 +442,7 @@ impl<S: Source> Engine<S> {
             tuned: (0.0, 0.0),
             board: [State::default(); BOARD_GROUPS],
             board_live: false,
+            loud: 0.0,
             eq: Eq::new(rate),
             sustain: 0.0,
             sostenuto: false,
@@ -471,6 +476,7 @@ impl<S: Source> Engine<S> {
         self.open_last = [0.0; 2];
         self.board = [State::default(); BOARD_GROUPS];
         self.board_live = false;
+        self.loud = 0.0;
         self.eq = Eq::new(self.model.rate);
         self.sustain = 0.0;
         self.sostenuto = false;
@@ -771,8 +777,9 @@ impl<S: Source> Engine<S> {
         let bridge = &mut bridge[..n];
         let mut knock = [0.0; CHUNK];
         let knock = &mut knock[..n];
-        left.fill(0.0);
-        right.fill(0.0);
+        // Between left and right.
+        let mut side = [0.0; CHUNK];
+        let side = &mut side[..n];
         let curve = self.model.damper.curve;
         let undamped_from = usize::from(self.model.damper.highest + 1 - FIRST_KEY);
         let pedaled = powf(1.0 - pedal, curve);
@@ -813,24 +820,28 @@ impl<S: Source> Engine<S> {
 
             let buf = &mut voice_buf[..n];
             buf.fill(0.0);
-            let sounds = self.source.render(slot, key, &self.model.notes, voice_damping, buf, knock);
+            let sounds = self.source.render(slot, key, &self.model.notes, voice_damping, self.loud * UNHEARD, buf, knock);
             any |= sounds;
             let from = v.gain;
             v.gain = if v.fading { (from - seconds / FADE).max(0.0) } else { from + (v.volume - from) * (seconds / FADE).min(1.0) };
             let slope = (v.gain - from) / n as f32;
             // Low strings to the left, as the player sits.
             let place = 0.35 * (key as f32 / (KEYS - 1) as f32 * 2.0 - 1.0);
-            let mut peak = 0.0f32;
-            let own = &mut self.own[key][..n];
-            for i in 0..n {
-                let x = buf[i] * (from + slope * (i + 1) as f32);
-                own[i] += x;
-                bridge[i] += x;
-                left[i] += x * (1.0 - place);
-                right[i] += x * (1.0 + place);
-                peak = peak.max(x.abs());
+            if from != 1.0 || slope != 0.0 {
+                for (i, x) in buf.iter_mut().enumerate() {
+                    *x *= from + slope * (i + 1) as f32;
+                }
             }
-            v.peak = peak;
+            for (own, x) in self.own[key].iter_mut().zip(buf.iter()) {
+                *own += x;
+            }
+            for (bridge, x) in bridge.iter_mut().zip(buf.iter()) {
+                *bridge += x;
+            }
+            for (side, x) in side.iter_mut().zip(buf.iter()) {
+                *side += x * place;
+            }
+            v.peak = largest(buf);
             let faded = v.fading && v.gain == 0.0;
             if faded || (!sounds && !v.held) {
                 self.source.scale(slot, 0.0);
@@ -839,6 +850,11 @@ impl<S: Source> Engine<S> {
             }
         }
 
+        for i in 0..n {
+            left[i] = bridge[i] - side[i];
+            right[i] = bridge[i] + side[i];
+        }
+        self.loud = largest(bridge);
         if self.model.sympathetic {
             self.answer(p, &damping, &key_active, pedal, bridge, left, right);
         }
@@ -929,7 +945,7 @@ impl<S: Source> Engine<S> {
                 let (state, turn) = (&mut self.open[g], &self.open_turn[g]);
                 match drive {
                     Some(drive) => state.answer(turn, damping, &self.model.open[g].push, drive, sum),
-                    None if live => state.ring(turn, damping, sum),
+                    None if live => state.ring(&turn.scaled(&[damping; LANES]), sum),
                     None => continue,
                 }
                 if state.peak() < REST {

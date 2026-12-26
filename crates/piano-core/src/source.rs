@@ -39,8 +39,9 @@ pub trait Source {
     fn strike(&mut self, slot: usize, key: usize, tables: &Self::Tables, strike: &Strike);
     /// Adds the next `out.len()` samples (at most [`crate::CHUNK`]) of `slot` (playing `key`) to `out`, multiplying
     /// what sounds by `damping` every sample (1: undamped), and the force of its hammer, in newtons, to `knock`.
-    /// False once silent.
-    fn render(&mut self, slot: usize, key: usize, tables: &Self::Tables, damping: f32, out: &mut [f32], knock: &mut [f32]) -> bool;
+    /// What is quieter than `unheard` need not go on. False once silent.
+    #[allow(clippy::too_many_arguments)]
+    fn render(&mut self, slot: usize, key: usize, tables: &Self::Tables, damping: f32, unheard: f32, out: &mut [f32], knock: &mut [f32]) -> bool;
     /// Scales what sounds, at once (0 ends it).
     fn scale(&mut self, slot: usize, gain: f32);
     fn reset(&mut self);

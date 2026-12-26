@@ -8,7 +8,7 @@
 
 use crate::math::{cos, exp, madd, powf, sin, sqrt, sqrtf};
 use crate::model::{Model, PARTIALS};
-use crate::modes::{fold, retune, Lane, State, Sum, Turn, LANES};
+use crate::modes::{folds, retune, Lane, State, Sum, Turn, LANES};
 use crate::source::{Source, Strike};
 use crate::{CHUNK, FIRST_KEY, KEYS};
 use alloc::boxed::Box;
@@ -39,6 +39,43 @@ const LENGTHWISE: f64 = 15.1;
 const LENGTHWISE_DECAY: f64 = 0.15;
 const PHANTOM: f64 = 0.18;
 const PHANTOM_KEYS: (f32, f32) = (45.0, 60.0);
+
+/// A group of modes that rings by itself is heard only at every second or fourth sample if its partials are low enough:
+/// no more than this many radians between two of those. The samples between are found from the five on either side
+/// ([`between`]), which the modes, left alone, can be asked for before their time: it delays nothing.
+const SLOW_ANGLE: f32 = 0.24 * TAU as f32;
+/// How many of those a run needs from before its first, and in all, at two samples each and at four.
+const BEFORE: usize = 7;
+const HALVES: usize = BEFORE + CHUNK / 2 + 5;
+const QUARTERS: usize = BEFORE + CHUNK / 4 + 9;
+/// Of them, the ones the last run already had, and how many of those are after its end.
+const KEPT_HALVES: usize = HALVES - CHUNK / 2;
+const KEPT_QUARTERS: usize = QUARTERS - CHUNK / 4;
+/// Fewer slow groups than this do not pay for the way back to the full rate.
+const SLOW_GROUPS: usize = 3;
+/// The sample midway between two, from the five on either side, nearest first: within -85 dB up to [`SLOW_ANGLE`], and
+/// exact at 0 Hz.
+const MIDWAY: [f32; 5] = [0.614_654_5, -0.153_905_13, 0.050_476_9, -0.013_163_21, 0.001_936_93];
+
+/// Adds samples at half the rate to `to`: `x[5]` and those after it to every second one, and before each the one midway.
+#[inline(never)]
+fn between(x: &[f32], to: &mut [f32]) {
+    let mut midway = [0.0; CHUNK / 2];
+    let (fours, _) = midway.as_chunks_mut::<4>();
+    for (at, four) in fours[..to.len() / 8].iter_mut().enumerate() {
+        let Some((x, _)) = x[4 * at..].split_first_chunk::<13>() else { return };
+        for (j, h) in MIDWAY.iter().enumerate() {
+            let (before, after) = (&x[4 - j..8 - j], &x[5 + j..9 + j]);
+            for i in 0..4 {
+                four[i] = madd(*h, before[i] + after[i], four[i]);
+            }
+        }
+    }
+    for (two, (midway, x)) in to.as_chunks_mut::<2>().0.iter_mut().zip(midway.iter().zip(&x[5..])) {
+        two[0] += midway;
+        two[1] += x;
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct Partial {
@@ -155,14 +192,19 @@ impl StringTables {
 /// soft note has next to none. It takes nothing back from the string.
 /// shortcut: every lengthwise mode is driven by the slope at the bridge, not by its own pairs of partials; drive each by
 /// its pairs if the bass is to be matched to one instrument.
+///
+/// It runs at half the rate, as the open strings do: these modes are low, and what drives them only counts by how far it
+/// moved from one step to the next.
 #[derive(Clone, Copy, Default)]
 struct Phantom {
     turn: Turn,
     /// All 0 where a string has none.
     push: Lane,
     state: State,
-    /// The last sample's square.
+    /// The square at the last step, what sounded then, and whether a sample has passed since.
     before: f32,
+    last: f32,
+    odd: bool,
 }
 
 impl Phantom {
@@ -171,40 +213,60 @@ impl Phantom {
         let mut p = Phantom::default();
         let (full, none) = PHANTOM_KEYS;
         let bass = f64::from(((none - midi) / (none - full)).clamp(0.0, 1.0));
-        let radius = exp(-3.0 * LN_10 / (LENGTHWISE_DECAY * rate));
+        let radius = exp(-6.0 * LN_10 / (LENGTHWISE_DECAY * rate));
         for i in 0..LANES {
             let hz = hz * (i + 1) as f64;
-            if hz > 0.42 * rate {
+            if hz > 0.21 * rate {
                 break;
             }
-            let angle = TAU * hz / rate;
+            let angle = 2.0 * TAU * hz / rate;
+            // The straight lines between two steps take a little off, the more the higher.
+            let line = 0.5 + 0.5 * cos(0.5 * angle);
             p.turn.c[i] = (radius * cos(angle)) as f32;
             p.turn.s[i] = (radius * sin(angle)) as f32;
-            p.push[i] = (PHANTOM * bass * radiation(hz) / even) as f32;
+            p.push[i] = (PHANTOM * bass * radiation(hz) / (even * line)) as f32;
         }
         p
     }
 
     /// Adds what the string's own sound, `string`, gives rise to. False once at rest.
-    fn answer(&mut self, damping: f32, string: &[Sum], out: &mut [f32]) -> bool {
+    fn answer(&mut self, damping: f32, string: &[f32], out: &mut [f32]) -> bool {
         if self.push[0] == 0.0 {
             return false;
         }
-        let mut drive = [0.0; CHUNK];
-        for (d, s) in drive.iter_mut().zip(string) {
-            // By its change: the steady part of the stretch is not heard.
-            let x = fold(s);
-            *d = x * x - self.before;
-            self.before = x * x;
+        // A step at every second sample; the first may be due at once.
+        let first = usize::from(!self.odd);
+        let steps = (string.len() + 1 - first) / 2;
+        self.odd = (string.len() - first).is_multiple_of(2);
+        // The square at each step after the last run's, and what sounds.
+        let (mut square, mut heard) = ([0.0; CHUNK / 2 + 1], [0.0; CHUNK / 2 + 1]);
+        (square[0], heard[0]) = (self.before, self.last);
+        for (to, x) in square[1..].iter_mut().zip(string[first..].chunks(2)) {
+            *to = x[0] * x[0];
         }
-        let mut sum = [[0.0; 4]; CHUNK];
-        self.state.answer(&self.turn, damping, &self.push, &drive[..out.len()], &mut sum);
-        for (out, s) in out.iter_mut().zip(&sum) {
-            *out += fold(s);
+        // By its change: the steady part of the stretch is not heard.
+        let mut drive = [0.0; CHUNK / 2];
+        for (d, x) in drive.iter_mut().zip(square.array_windows::<2>()) {
+            *d = x[1] - x[0];
+        }
+        let mut sum = [[0.0; 4]; CHUNK / 2];
+        self.state.answer(&self.turn, damping * damping, &self.push, &drive[..steps], &mut sum);
+        folds(&sum[..steps], &mut heard[1..]);
+        (self.before, self.last) = (square[steps], heard[steps]);
+        if first == 1 {
+            out[0] += heard[0];
+        }
+        let (twos, one) = out[first..].as_chunks_mut::<2>();
+        for (two, x) in twos.iter_mut().zip(heard.array_windows::<2>()) {
+            two[0] += 0.5 * (x[0] + x[1]);
+            two[1] += x[1];
+        }
+        if let [out] = one {
+            *out += 0.5 * (heard[steps - 1] + heard[steps]);
         }
         let sounds = self.state.peak() >= REST;
         if !sounds {
-            self.state = State::default();
+            (self.state, self.last, self.odd) = (State::default(), 0.0, false);
         }
         sounds
     }
@@ -268,6 +330,13 @@ struct Voice {
     reach: [Lane; GROUPS],
     push_v: [Lane; GROUPS],
     push_w: [Lane; GROUPS],
+    /// The samples from one that is heard to the next while a group rings by itself (1, 2 or 4), and that turn.
+    pace: [u8; GROUPS],
+    slow: [Turn; GROUPS],
+    /// The slow groups have been asked for the next run's first samples, and their states are past those.
+    ahead: bool,
+    halves: [f32; KEPT_HALVES],
+    quarters: [f32; KEPT_QUARTERS],
     /// The groups that sound, a bit each.
     live: u16,
     felt: Felt,
@@ -280,6 +349,11 @@ const REST_VOICE: Voice = Voice {
     reach: [[0.0; LANES]; GROUPS],
     push_v: [[0.0; LANES]; GROUPS],
     push_w: [[0.0; LANES]; GROUPS],
+    pace: [1; GROUPS],
+    slow: [Turn { c: [0.0; LANES], s: [0.0; LANES] }; GROUPS],
+    ahead: false,
+    halves: [0.0; KEPT_HALVES],
+    quarters: [0.0; KEPT_QUARTERS],
     live: 0,
     felt: Felt {
         active: false,
@@ -295,7 +369,14 @@ const REST_VOICE: Voice = Voice {
         give: 1.0,
         left: 0.0,
     },
-    phantom: Phantom { turn: Turn { c: [0.0; LANES], s: [0.0; LANES] }, push: [0.0; LANES], state: State { v: [0.0; LANES], w: [0.0; LANES] }, before: 0.0 },
+    phantom: Phantom {
+        turn: Turn { c: [0.0; LANES], s: [0.0; LANES] },
+        push: [0.0; LANES],
+        state: State { v: [0.0; LANES], w: [0.0; LANES] },
+        before: 0.0,
+        last: 0.0,
+        odd: false,
+    },
 };
 
 /// Hammer and strings, computed.
@@ -303,15 +384,12 @@ pub struct Modeled {
     voices: Box<[Voice]>,
 }
 
-/// Which group and lane holds a partial's mode: the doubled partials' two sets alternate by group, low ones first.
+/// Which group and lane holds a partial's mode: in rising order, the doubled partials' two side by side, so that a
+/// short string fills few groups and a group's partials are near one another.
 #[inline]
 fn place(partial: usize, second: bool) -> (usize, usize) {
-    let (group, lane) = (partial / LANES, partial % LANES);
-    if partial < DOUBLED {
-        (group * 2 + usize::from(second), lane)
-    } else {
-        (group + DOUBLED / LANES, lane)
-    }
+    let mode = partial + partial.min(DOUBLED) + usize::from(second);
+    (mode / LANES, mode % LANES)
 }
 
 impl Modeled {
@@ -320,15 +398,19 @@ impl Modeled {
 
 impl Voice {
     fn strike(&mut self, table: &KeyTable, tables: &StringTables, strike: &Strike) {
+        self.set_ahead(false);
         let together = TOGETHER - 0.35 * strike.soft;
         let point = (table.strike_point * strike.strike_point).clamp(0.01, 0.5);
         // sin(n * pi * point) by recurrence.
         let turn = 2.0 * crate::math::cosf(PI as f32 * point);
         let (mut before, mut now) = (0.0, crate::math::sinf(PI as f32 * point));
         let mut give = 0.0;
+        // The most a mode of each group turns, and loses, in a sample.
+        let mut most = [(0.0f32, 0.0f32); GROUPS];
         self.live = 0;
         // What sounds goes on, as the string's own modes do.
-        self.phantom = Phantom { state: self.phantom.state, before: self.phantom.before, ..table.phantom };
+        let was = self.phantom;
+        self.phantom = Phantom { turn: table.phantom.turn, push: table.phantom.push, ..was };
         for (n, p) in table.partials[..table.len].iter().enumerate() {
             let shape = now * p.width;
             (before, now) = (now, turn * now - before);
@@ -343,8 +425,11 @@ impl Voice {
                     (_, true) => (1.0 - together, APART_LOSS, -1.0),
                 };
                 let (g, i) = place(n, second);
-                let (c, s) = retune(p.c, p.s, p.angle, strike.tune * (1.0 + side * table.detune * strike.detune));
-                let x = p.loss * loss / strike.decay;
+                let ratio = strike.tune * (1.0 + side * table.detune * strike.detune);
+                let (c, s) = retune(p.c, p.s, p.angle, ratio);
+                // Past 1 the series below would turn a loss into a gain.
+                let x = (p.loss * loss / strike.decay).min(1.0);
+                most[g] = (most[g].0.max(p.angle * ratio), most[g].1.max(x));
                 let radius = 1.0 - x + 0.5 * x * x;
                 self.turn[g].c[i] = c * radius;
                 self.turn[g].s[i] = s * radius;
@@ -361,6 +446,7 @@ impl Voice {
                 self.live |= 1 << g;
             }
         }
+        self.set_pace(&most);
         let recoil = tables.dt / table.mass;
         let at: f32 = (0..GROUPS).map(|g| (0..LANES).map(|i| self.reach[g][i] * self.state[g].w[i]).sum::<f32>()).sum();
         self.felt = Felt {
@@ -377,6 +463,106 @@ impl Voice {
             give: give + 0.5 * tables.dt * recoil,
             left: HAMMER_TIME,
         };
+    }
+
+    /// How often each group is heard when it rings by itself, from the most its modes turn and lose in a sample.
+    fn set_pace(&mut self, most: &[(f32, f32); GROUPS]) {
+        for (pace, (angle, loss)) in self.pace.iter_mut().zip(most) {
+            // A mode that is soon spent would be asked for a time when it was far louder.
+            let fits = |by: f32| angle * by <= SLOW_ANGLE && loss * by * (BEFORE + 1) as f32 <= 1.0;
+            *pace = if fits(4.0) {
+                4
+            } else if fits(2.0) {
+                2
+            } else {
+                1
+            };
+        }
+        if (0..GROUPS).filter(|g| self.live & 1 << g != 0 && self.pace[*g] > 1).count() < SLOW_GROUPS {
+            self.pace = [1; GROUPS];
+        }
+        for g in (0..GROUPS).filter(|g| self.live & 1 << g != 0) {
+            let two = self.turn[g].then(&self.turn[g]);
+            self.slow[g] = match self.pace[g] {
+                1 => self.turn[g],
+                2 => two,
+                _ => two.then(&two),
+            };
+        }
+    }
+
+    /// Asks the slow groups for the samples around now that the next run begins with, or takes them back to now.
+    fn set_ahead(&mut self, ahead: bool) {
+        if core::mem::replace(&mut self.ahead, ahead) == ahead {
+            return;
+        }
+        let (mut halves, mut quarters) = ([[0.0; 4]; KEPT_HALVES], [[0.0; 4]; KEPT_QUARTERS]);
+        for g in (0..GROUPS).filter(|g| self.live & 1 << g != 0 && self.pace[*g] > 1) {
+            let (state, slow) = (&mut self.state[g], &self.slow[g]);
+            let twice = |t: Turn| t.then(&t);
+            let four = twice(twice(*slow));
+            let points = if self.pace[g] == 2 { &mut halves[..] } else { &mut quarters[..] };
+            if ahead {
+                state.step(&twice(four).back());
+                state.ring(slow, points);
+            } else {
+                // 4 past now at two samples each, 8 at four.
+                state.step(&if self.pace[g] == 2 { four } else { twice(four) }.back());
+            }
+        }
+        folds(&halves, &mut self.halves);
+        folds(&quarters, &mut self.quarters);
+    }
+
+    /// A run of the strings by themselves, into `string`.
+    fn free(&mut self, damping: f32, rest: f32, string: &mut [f32]) {
+        let (mut full, mut halves, mut quarters) = ([[0.0; 4]; CHUNK], [[0.0; 4]; CHUNK / 2], [[0.0; 4]; CHUNK / 4]);
+        let n = string.len();
+        self.set_ahead(n == CHUNK);
+        // The damper takes the same off every mode, so it can come after them.
+        let kept = if damping == 1.0 { 1.0 } else { (0..n).fold(1.0, |kept, _| kept * damping) };
+        let live = self.live;
+        for g in (0..GROUPS).filter(|g| live & 1 << g != 0) {
+            let state = &mut self.state[g];
+            match if self.ahead { self.pace[g] } else { 1 } {
+                1 => state.ring(&self.turn[g], &mut full[..n]),
+                2 => state.ring(&self.slow[g], &mut halves),
+                _ => state.ring(&self.slow[g], &mut quarters),
+            }
+            if kept != 1.0 {
+                state.scale(kept);
+            }
+            if state.peak() < rest {
+                *state = State::default();
+                self.live &= !(1 << g);
+            }
+        }
+        folds(&full[..n], string);
+        if self.ahead && self.pace != [1; GROUPS] {
+            // Point `i` of `half` is the sound after 2 * (i - 7) samples, of `quarter` after 4 * (i - 7).
+            // Both are longer than they have points only for `between` to go by fours.
+            let (mut half, mut quarter) = ([0.0; HALVES + 7], [0.0; QUARTERS + 5]);
+            half[..KEPT_HALVES].copy_from_slice(&self.halves);
+            folds(&halves, &mut half[KEPT_HALVES..]);
+            quarter[..KEPT_QUARTERS].copy_from_slice(&self.quarters);
+            folds(&quarters, &mut quarter[KEPT_QUARTERS..]);
+            // What the next run begins with, before one is added to the other, and as damped as it will be.
+            for (to, x) in self.halves.iter_mut().zip(&half[CHUNK / 2..]) {
+                *to = x * kept;
+            }
+            for (to, x) in self.quarters.iter_mut().zip(&quarter[CHUNK / 4..]) {
+                *to = x * kept;
+            }
+            between(&quarter, &mut half[2..]);
+            between(&half[3..], string);
+        }
+        if damping != 1.0 {
+            let mut kept = 1.0;
+            for x in string {
+                kept *= damping;
+                *x *= kept;
+            }
+        }
     }
 
     /// A run with the hammer at the string: all the modes sample by sample, since the force needs them all.
@@ -424,29 +610,22 @@ impl Voice {
 }
 
 impl Modeled {
-    pub(crate) fn render_key(&mut self, key: usize, damping: f32, out: &mut [f32], knock: &mut [f32]) -> bool {
+    pub(crate) fn render_key(&mut self, key: usize, damping: f32, unheard: f32, out: &mut [f32], knock: &mut [f32]) -> bool {
         let voice = &mut self.voices[key];
-        let mut sum = [[0.0; 4]; CHUNK];
-        let sum = &mut sum[..out.len()];
+        let mut string = [0.0; CHUNK];
+        let string = &mut string[..out.len()];
         if voice.felt.active {
-            voice.touched(damping, sum, knock);
+            let mut sum = [[0.0; 4]; CHUNK];
+            voice.set_ahead(false);
+            voice.touched(damping, &mut sum[..out.len()], knock);
+            folds(&sum[..out.len()], string);
         } else {
-            for g in 0..GROUPS {
-                if voice.live & 1 << g == 0 {
-                    continue;
-                }
-                let state = &mut voice.state[g];
-                state.ring(&voice.turn[g], damping, sum);
-                if state.peak() < REST {
-                    *state = State::default();
-                    voice.live &= !(1 << g);
-                }
-            }
+            voice.free(damping, unheard.max(REST), string);
         }
-        for (out, s) in out.iter_mut().zip(sum.iter()) {
-            *out += fold(s);
+        for (out, x) in out.iter_mut().zip(string.iter()) {
+            *out += x;
         }
-        let phantom = voice.phantom.answer(damping, sum, out);
+        let phantom = voice.phantom.answer(damping, string, out);
         voice.felt.active || voice.live != 0 || phantom
     }
 }
@@ -462,13 +641,17 @@ impl Source for Modeled {
         self.voices[key].strike(&tables.keys[key], tables, strike);
     }
 
-    fn render(&mut self, _slot: usize, key: usize, _tables: &StringTables, damping: f32, out: &mut [f32], knock: &mut [f32]) -> bool {
-        self.render_key(key, damping, out, knock)
+    fn render(&mut self, _slot: usize, key: usize, _tables: &StringTables, damping: f32, unheard: f32, out: &mut [f32], knock: &mut [f32]) -> bool {
+        self.render_key(key, damping, unheard, out, knock)
     }
 
     fn scale(&mut self, slot: usize, gain: f32) {
         let Some(voice) = self.voices.get_mut(slot) else { return };
         voice.phantom.before *= gain * gain;
+        voice.phantom.last *= gain;
+        for x in voice.halves.iter_mut().chain(&mut voice.quarters) {
+            *x *= gain;
+        }
         for s in voice.state.iter_mut().chain([&mut voice.phantom.state]) {
             for x in s.v.iter_mut().chain(&mut s.w) {
                 *x *= gain;
@@ -476,6 +659,8 @@ impl Source for Modeled {
         }
         if gain == 0.0 {
             voice.live = 0;
+            voice.ahead = false;
+            voice.phantom.odd = false;
             voice.felt.active = false;
         }
     }
@@ -528,7 +713,7 @@ mod tests {
                 let mut pushed = 0.0;
                 while source.voices[key].felt.active {
                     let (mut out, mut knock) = ([0.0; 16], [0.0; 16]);
-                    source.render(key, key, &tables, 1.0, &mut out, &mut knock);
+                    source.render(key, key, &tables, 1.0, 0.0, &mut out, &mut knock);
                     assert!(knock.iter().all(|f| *f >= 0.0 && f.is_finite()), "key {key}");
                     pushed += knock.iter().sum::<f32>();
                     most = most.max(string_energy(&source.voices[key], &tables.keys[key]));
@@ -548,7 +733,7 @@ mod tests {
         // Strike at an eighth of the length: partials 8, 16, ... rest there.
         source.strike(key, key, &tables, &blow(2.0, 1.0, 0.125 / tables.keys[key].strike_point));
         while source.voices[key].felt.active {
-            source.render(key, key, &tables, 1.0, &mut [0.0; 64], &mut [0.0; 64]);
+            source.render(key, key, &tables, 1.0, 0.0, &mut [0.0; 64], &mut [0.0; 64]);
         }
         let size = |n: usize| {
             let (g, i) = place(n - 1, false);
@@ -571,11 +756,10 @@ mod tests {
             let mut phantom = Phantom::new(33.0, 830.0, 1.0, RATE);
             let mut out = vec![0.0; 48_000];
             for (at, out) in out.chunks_mut(CHUNK).enumerate() {
-                let mut string = [[0.0; 4]; CHUNK];
+                let mut string = [0.0; CHUNK];
                 for (i, s) in string.iter_mut().enumerate() {
                     let t = TAU * (at * CHUNK + i) as f64 / RATE;
-                    s[0] = (size * (200.0 * t).sin()) as f32;
-                    s[1] = (size * (270.0 * t).sin()) as f32;
+                    *s = (size * ((200.0 * t).sin() + (270.0 * t).sin())) as f32;
                 }
                 phantom.answer(1.0, &string, out);
             }
@@ -612,7 +796,7 @@ mod tests {
                 source.strike(key, key, tables, &blow(speed, 1.0, 1.0));
                 let mut out = vec![0.0; 9600];
                 for out in out.chunks_mut(CHUNK) {
-                    source.render(key, key, tables, 1.0, out, &mut [0.0; CHUNK]);
+                    source.render(key, key, tables, 1.0, 0.0, out, &mut [0.0; CHUNK]);
                 }
                 out
             };
@@ -631,6 +815,42 @@ mod tests {
         }
         for key in [39, 60, 87] {
             assert_eq!(play(key, 5.5).1, 0.0, "key {key}");
+        }
+    }
+
+    /// Low partials are heard at fewer samples and the rest found between them: against every mode turned sample by sample
+    /// in twice the precision, through changes of the damping and runs of every length.
+    #[test]
+    fn a_string_left_alone_rings_as_its_modes_do() {
+        let tables = StringTables::new(&Model::oscairn(), RATE);
+        for key in [0, 12, 30, 45, 60, KEYS - 1] {
+            let mut source = Modeled::new();
+            source.strike(key, key, &tables, &blow(4.0, 1.0, 1.0));
+            while source.voices[key].felt.active {
+                source.render(key, key, &tables, 1.0, 0.0, &mut [0.0; 64], &mut [0.0; 64]);
+            }
+            let voice = &mut source.voices[key];
+            voice.set_ahead(false);
+            let mut modes: Vec<[f64; 4]> = (0..GROUPS)
+                .flat_map(|g| (0..LANES).map(move |i| (g, i)))
+                .map(|(g, i)| [voice.state[g].v[i], voice.state[g].w[i], voice.turn[g].c[i], voice.turn[g].s[i]].map(f64::from))
+                .collect();
+            let (mut wrong, mut most) = (0.0f64, 0.0f64);
+            for (run, n) in [64, 64, 64, 37, 64, 64, 1, 27, 64, 64, 64, 64].into_iter().enumerate() {
+                let damping = if run > 7 { 0.998 } else { 1.0 };
+                let mut string = [0.0; CHUNK];
+                voice.free(damping, 0.0, &mut string[..n]);
+                for x in &string[..n] {
+                    let mut exact = 0.0;
+                    for [v, w, c, s] in &mut modes {
+                        (*v, *w) = (f64::from(damping) * (*c * *v - *s * *w), f64::from(damping) * (*s * *v + *c * *w));
+                        exact += *w;
+                    }
+                    wrong = wrong.max((exact - f64::from(*x)).abs());
+                    most = most.max(exact.abs());
+                }
+            }
+            assert!(wrong < 2.0e-4 * most, "key {key}: {wrong} off of {most}");
         }
     }
 
