@@ -25,7 +25,7 @@ This is the first milestone of [oscairn/piano#1](https://github.com/oscairn/pian
   ([docs/models.md](docs/models.md)). A model is modeled, sampled (`.owf`/`.osp` recordings with modeled dampers and
   pedals) or hybrid (recordings with modeled open strings and soundboard as well, or recorded onsets over modeled
   strings). It may have up to 97 keys, C0 to C8, a voicing for each of them, a muffler, an electric grand's pickups, and
-  the sound of the key landing on its bed.
+  the sound of the key landing on its bed. `oscairn_piano_core::fit` fits soundboards and onsets to recordings, offline.
 - **26 parameters** ([docs/parameters.md](docs/parameters.md)), a layout of six pages, saved state, and an init library.
 
 It reports no latency and allocates nothing while it plays.
@@ -34,6 +34,7 @@ It reports no latency and allocates nothing while it plays.
 
 - A release workflow.
 - A measurement on the FANTOM-0: [docs/performance.md](docs/performance.md) has counted instructions only.
+- A model fitted to a recorded piano: the fitting functions have been tested on synthetic sounds only.
 - Voicing by ear: the built-in model was tuned with the numbers `examples/survey.rs` prints.
 
 ## Layout

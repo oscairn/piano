@@ -143,6 +143,19 @@ The first milliseconds of a note hold what a model of strings does not: the acti
   strings nor soundboard.
 - `hammer.knock` is -60 dB unless given, as the residual has the knock in it.
 
+## Fitting to recordings
+
+`oscairn_piano_core::fit` measures, offline and never while playing:
+
+- `fit::board(left, right, rate, count)` finds up to 96 resonances in the stereo impulse response of a tap on the bridge
+  and gives them as a `Board`, whose `modes` are the fields of `soundboard.modes`. The response must begin with the tap.
+  The loudest gain is made 1, as a recording does not say how hard the tap was.
+- `fit::onset(note, rate, how)` fits a note's partials once the blow is over, follows them back to it, subtracts them and
+  fades the rest out: the residual an `onset` sample holds.
+- `fit::damped` is what both use: a sound as a sum of damped sinusoids.
+
+They have been tested on synthetic sounds whose makeup is known, not on a recorded piano.
+
 ## Makers' names
 
 A model made to sound like a particular maker's instrument ships in a package of its own. No maker's name appears in

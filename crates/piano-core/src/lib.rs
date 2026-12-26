@@ -11,6 +11,8 @@ extern crate alloc;
 
 mod engine;
 mod eq;
+#[cfg(feature = "std")]
+pub mod fit;
 mod math;
 mod model;
 mod modes;
