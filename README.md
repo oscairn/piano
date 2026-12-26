@@ -33,7 +33,8 @@ It reports no latency and allocates nothing while it plays.
 ## Not yet
 
 - A release workflow.
-- A measurement on the FANTOM-0: [docs/performance.md](docs/performance.md) has counted instructions only.
+- A measurement of this build on a Cortex-A53: [docs/performance.md](docs/performance.md) estimates it from counted
+  instructions and an earlier build's times.
 - A model fitted to a recorded piano: the fitting functions have been tested on synthetic sounds only.
 - Voicing by ear: the built-in model was tuned with the numbers `examples/survey.rs` prints.
 
