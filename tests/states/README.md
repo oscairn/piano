@@ -11,6 +11,7 @@ The `oscairn/packages` `state-check` job plays these same files against publishe
 - `0.1.0`: initial release (built-in modeled Oscairn piano; `oscairn-plugin` CLAP state).
 - `0.2.0`: polyphony to 256, hybrid and sampled models; the last version without Lid and Mic Position (24 parameters).
 - `0.3.0`: phantom partials, duplex scale, Lid and Mic Position (26 parameters); model format 2.
+- `0.3.2`: v0.3.2 release (26 parameters; model format 2).
 
 ## The files
 
@@ -36,6 +37,15 @@ them again with a later build: they would gain its parameters.
 - `soft-intimate.state`: Hammer Hardness -40, Tone -30, String Decay 80, Soundboard -4 dB, Board Decay 150, Lid 35, Mic Position Close (1).
 
 Written by the source at tag `v0.3.0`, with the generator below pointed at `0.3.0` and given these values. Do not write
+them again with a later build: they would gain its parameters.
+
+### 0.3.2
+
+- `default-oscairn.state`: fresh instance at defaults.
+- `bright-concert.state`: Hammer Hardness 45, Tone 35, String Resonance 3 dB, Stereo Width 130, Polyphony Limit 128, Lid 100, Mic Position Stage (2).
+- `soft-intimate.state`: Hammer Hardness -40, Tone -30, String Decay 80, Soundboard -4 dB, Board Decay 150, Lid 35, Mic Position Close (1).
+
+Written by the source at tag `v0.3.2`, with the generator below pointed at `0.3.2` and given these values. Do not write
 them again with a later build: they would gain its parameters.
 
 ## Regenerating 0.1.0 states
