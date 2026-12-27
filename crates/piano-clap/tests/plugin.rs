@@ -697,7 +697,7 @@ fn saved_test_states_open_and_sound() {
             count += 1;
         }
     }
-    assert!(count >= 9, "expected at least 9 saved test states, found {count}");
+    assert!(count >= 12, "expected at least 12 saved test states, found {count}");
 }
 
 #[test]
