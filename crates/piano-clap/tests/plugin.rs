@@ -667,6 +667,11 @@ fn saved_test_states_open_and_sound() {
         if !vdir.is_dir() {
             continue;
         }
+        let version = vdir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let expected_params = match version {
+            "0.1.0" | "0.2.0" => 24,
+            _ => 26,
+        };
         let mut files: Vec<PathBuf> =
             std::fs::read_dir(&vdir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().and_then(|s| s.to_str()) == Some("state")).collect();
         files.sort();
@@ -676,7 +681,7 @@ fn saved_test_states_open_and_sound() {
             assert!(r.h.load(&bytes), "failed to load {}", file.display());
             // What the state holds is kept, and what it does not know of is at its default.
             let saved = oscairn_plugin::read_state(&bytes).unwrap().unwrap().values;
-            assert_eq!(saved.len(), 24, "{} is not from before Lid and Mic Position", file.display());
+            assert_eq!(saved.len(), expected_params, "{} parameter count mismatch for {version}", file.display());
             for p in PARAMS {
                 let expected = saved.iter().find(|(id, _)| *id == p.id).map_or(p.default, |(_, value)| *value);
                 assert_eq!(r.value(p.id), expected, "{} in {}", p.name, file.display());
@@ -692,7 +697,7 @@ fn saved_test_states_open_and_sound() {
             count += 1;
         }
     }
-    assert!(count >= 6, "expected at least 6 saved test states, found {count}");
+    assert!(count >= 9, "expected at least 9 saved test states, found {count}");
 }
 
 #[test]
