@@ -896,3 +896,47 @@ fn a_recorded_onset_is_heard_over_the_strings_and_moves_nothing() {
         assert!((twice[i] - plain2[i] - first - second).abs() < 1.0e-4, "at {i}");
     }
 }
+
+#[test]
+fn stereo_soundstage_spreads_keys_and_collapses_cleanly_to_mono() {
+    let lr_db = |key: usize, p: Params| {
+        let (l, r) = Rig::with(p).strike(key, 0.8).stereo(0.4);
+        db(rms(&l) / rms(&r))
+    };
+    // Direct strings + ITD + decorrelation: strong player-perspective separation across the keyboard.
+    let dry = Rig::strings_only();
+    assert!(lr_db(21, dry) > 8.0, "A1 direct should be >8 dB Left: {:.2} dB", lr_db(21, dry));
+    assert!(lr_db(C3, dry) > 4.0, "C3 direct should be >4 dB Left: {:.2} dB", lr_db(C3, dry));
+    assert!(lr_db(72, dry) < -4.5, "C6 direct should be >4.5 dB Right: {:.2} dB", lr_db(72, dry));
+    assert!(lr_db(84, dry) < -8.0, "C7 direct should be >8 dB Right: {:.2} dB", lr_db(84, dry));
+
+    // Full piano (with soundboard): bass clearly Left, treble clearly Right, wider than the old ±35% pan.
+    let p = Params::default();
+    let a1 = lr_db(21, p);
+    let c3 = lr_db(C3, p);
+    let c6 = lr_db(72, p);
+    let c7 = lr_db(84, p);
+    assert!(a1 > 4.0, "A1 should be clearly louder on Left: {a1:.2} dB");
+    assert!(c3 > 2.0, "C3 should lean Left: {c3:.2} dB");
+    assert!(c6 < -3.0, "C6 should lean Right: {c6:.2} dB");
+    assert!(c7 < -6.0, "C7 should be clearly louder on Right: {c7:.2} dB");
+
+    // Center note (E4) stays balanced left/right while carrying subtle stereo decorrelation.
+    let (el, er) = Rig::with(dry).strike(E4, 0.8).stereo(0.4);
+    let e_side: Vec<f32> = el.iter().zip(&er).map(|(l, r)| 0.5 * (l - r)).collect();
+    let e_mid: Vec<f32> = el.iter().zip(&er).map(|(l, r)| 0.5 * (l + r)).collect();
+    assert!(db(rms(&el) / rms(&er)).abs() < 1.0, "E4 should be centered: {:.2} dB", db(rms(&el) / rms(&er)));
+    assert!(rms(&e_side) / rms(&e_mid) > 0.03, "E4 should have subtle stereo bloom");
+
+    // Stereo Width = 0% collapses bit-exactly to mono with no comb filtering across the keyboard.
+    let mono_p = Params { width: 0.0, ..dry };
+    for key in [A0, 21, C3, E4, 72, 84, 96] {
+        let (l, r) = Rig::with(mono_p).strike(key, 0.8).stereo(0.3);
+        assert_eq!(l, r, "key {key} is not bit-exact mono at width = 0%");
+    }
+    // Mono sum at width = 0% vs stereo L+R sum stays close in energy (no deep comb cancellation).
+    let (ml, _) = Rig::with(mono_p).strike(21, 0.8).stereo(0.4);
+    let (sl, sr) = Rig::with(dry).strike(21, 0.8).stereo(0.4);
+    let sum: Vec<f32> = sl.iter().zip(&sr).map(|(l, r)| 0.5 * (l + r)).collect();
+    assert!(db(rms(&sum) / rms(&ml)).abs() < 1.5, "mono sum shifted by {:.2} dB", db(rms(&sum) / rms(&ml)));
+}

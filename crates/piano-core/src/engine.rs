@@ -8,6 +8,7 @@ use crate::model::{Damper, MicWeight, Model, BOARD_MODES, MICS};
 use crate::modes::{fold, largest, retune, Lane, State, Sum, Turn, LANES};
 use crate::sampled::{AnySource, AnyTables, SampleBank, SampleTables, Sampled, SourceKind};
 use crate::source::{Source, Strike};
+use crate::stereo::{direct_gains, key_place, Stereo};
 use crate::strings::{partial_hz, partial_loss, radiation, Modeled, StringTables};
 use crate::{CHUNK, FIRST_KEY, KEYS, MAX_POLYPHONY};
 use alloc::boxed::Box;
@@ -408,6 +409,7 @@ pub struct Engine<S: Source = Modeled> {
     onset: Sampled,
     onset_second: [bool; KEYS],
     eq: Eq,
+    stereo: Stereo,
     /// Pedal positions, 0 to 1.
     sustain: f32,
     sostenuto: bool,
@@ -481,6 +483,7 @@ impl<S: Source> Engine<S> {
             onset: Sampled::new(),
             onset_second: [false; KEYS],
             eq: Eq::new(rate),
+            stereo: Stereo::new(rate),
             sustain: 0.0,
             sostenuto: false,
             soft: 0.0,
@@ -518,6 +521,7 @@ impl<S: Source> Engine<S> {
         self.onset.reset();
         self.onset_second = [false; KEYS];
         self.eq = Eq::new(self.model.rate);
+        self.stereo.clear();
         self.sustain = 0.0;
         self.sostenuto = false;
         self.soft = 0.0;
@@ -836,9 +840,12 @@ impl<S: Source> Engine<S> {
         let bridge = &mut bridge[..n];
         let mut knock = [0.0; CHUNK];
         let knock = &mut knock[..n];
-        // Between left and right; and what is heard but does not move the bridge.
-        let (mut side, mut apart) = ([0.0; CHUNK], [0.0; CHUNK]);
-        let (side, apart) = (&mut side[..n], &mut apart[..n]);
+        // Direct sound accumulates into `left`/`right`, with far-mic ITD routed through `far_l`/`far_r`.
+        left.fill(0.0);
+        right.fill(0.0);
+        let (mut far_l, mut far_r) = ([0.0; CHUNK], [0.0; CHUNK]);
+        let (far_l, far_r) = (&mut far_l[..n], &mut far_r[..n]);
+        let itd = self.glide[WIDTH].clamp(0.0, 1.0);
         let curve = self.model.damper.curve;
         let undamped_from = usize::from(self.model.damper.highest + 1 - FIRST_KEY);
         let pedaled = powf(1.0 - pedal, curve);
@@ -884,20 +891,27 @@ impl<S: Source> Engine<S> {
             v.gain = if v.fading { (from - seconds / FADE).max(0.0) } else { from + (v.volume - from) * (seconds / FADE).min(1.0) };
             let slope = (v.gain - from) / n as f32;
             // Low strings to the left, as the player sits.
-            let place = 0.35 * ((f32::from(FIRST_KEY) + key as f32 - 21.0) / 87.0 * 2.0 - 1.0);
+            let (l_dir, r_dir, l_far, r_far) = direct_gains(key_place(key), itd);
             if from != 1.0 || slope != 0.0 {
                 for (i, x) in buf.iter_mut().enumerate() {
                     *x *= from + slope * (i + 1) as f32;
                 }
             }
-            for (own, x) in self.own[key].iter_mut().zip(buf.iter()) {
-                *own += x;
+            for i in 0..n {
+                let x = buf[i];
+                self.own[key][i] += x;
+                bridge[i] += x;
+                left[i] += x * l_dir;
+                right[i] += x * r_dir;
             }
-            for (bridge, x) in bridge.iter_mut().zip(buf.iter()) {
-                *bridge += x;
-            }
-            for (side, x) in side.iter_mut().zip(buf.iter()) {
-                *side += x * place;
+            if l_far > 0.0 {
+                for (f, &x) in far_l.iter_mut().zip(buf.iter()) {
+                    *f += x * l_far;
+                }
+            } else if r_far > 0.0 {
+                for (f, &x) in far_r.iter_mut().zip(buf.iter()) {
+                    *f += x * r_far;
+                }
             }
             v.peak = largest(buf);
             let mut sounds = sounds;
@@ -906,10 +920,12 @@ impl<S: Source> Engine<S> {
                 for of in [key, key + KEYS] {
                     sounds |= self.onset.render(of, key, onset, voice_damping, 0.0, buf, &mut []);
                 }
-                for (i, x) in buf.iter().enumerate() {
-                    let x = x * (from + slope * (i + 1) as f32);
-                    apart[i] += x;
-                    side[i] += x * place;
+                for i in 0..n {
+                    let x = buf[i] * (from + slope * (i + 1) as f32);
+                    left[i] += x * l_dir;
+                    right[i] += x * r_dir;
+                    far_l[i] += x * l_far;
+                    far_r[i] += x * r_far;
                 }
             }
             any |= sounds;
@@ -925,10 +941,7 @@ impl<S: Source> Engine<S> {
             }
         }
 
-        for i in 0..n {
-            left[i] = bridge[i] + apart[i] - side[i];
-            right[i] = bridge[i] + apart[i] + side[i];
-        }
+        self.stereo.apply_itd(far_l, far_r, left, right);
         self.loud = largest(bridge);
         if self.model.sympathetic {
             self.answer(p, &damping, &key_active, pedal, bridge, left, right);
@@ -940,9 +953,18 @@ impl<S: Source> Engine<S> {
         // A model waiting to be played: out in this run, in again in the next.
         let (from, to) = (if core::mem::take(&mut self.enter) { 0.0 } else { was[LEVEL] }, if self.next.is_some() { 0.0 } else { g[LEVEL] });
         let slope = (to - from) / n as f32;
+        let mut decorr = [0.0; CHUNK];
+        let decorr = &mut decorr[..n];
+        if g[WIDTH] > 0.0 || self.stereo.decorr_live() {
+            for i in 0..n {
+                decorr[i] = 0.5 * (left[i] + right[i]);
+            }
+            self.stereo.decorrelate(decorr);
+        }
         for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
             let level = from + slope * (i + 1) as f32;
-            let (mid, side) = (0.5 * (*l + *r), 0.5 * (*l - *r) * g[WIDTH]);
+            let mid = 0.5 * (*l + *r);
+            let side = (0.5 * (*l - *r) + decorr[i]) * g[WIDTH];
             *l = (mid + side) * level;
             *r = (mid - side) * level;
         }
@@ -954,6 +976,7 @@ impl<S: Source> Engine<S> {
             && !self.open_live.contains(&true)
             && !self.duplex_live
             && !self.board_live
+            && !self.stereo.is_live()
             && self.thump == (0.0, 0.0)
             && self.damper_noise + self.pedal_noise == 0.0;
         if self.idle {
@@ -961,6 +984,7 @@ impl<S: Source> Engine<S> {
             self.enter = false;
             self.random = SEED;
             self.eq.clear();
+            self.stereo.clear();
             self.open_odd = false;
             self.bridge_carry = 0.0;
             self.open_carry = [0.0; KEYS];
@@ -1064,16 +1088,16 @@ impl<S: Source> Engine<S> {
                 }
                 let (low, high) = (now[0] * level, now[1] * level);
                 bridge[i] += low + high;
-                left[i] += 1.2 * low + 0.8 * high;
-                right[i] += 0.8 * low + 1.2 * high;
+                left[i] += 1.25 * low + 0.75 * high;
+                right[i] += 0.75 * low + 1.25 * high;
             }
         }
         if self.duplex_live {
             for i in 0..n {
                 let x = fold(&shimmer[i]) * self.glide[RESONANCE];
                 bridge[i] += x;
-                left[i] += 0.8 * x;
-                right[i] += 1.2 * x;
+                left[i] += 0.7 * x;
+                right[i] += 1.3 * x;
             }
         }
     }

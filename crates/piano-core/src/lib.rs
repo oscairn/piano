@@ -18,6 +18,7 @@ mod model;
 mod modes;
 mod sampled;
 mod source;
+mod stereo;
 mod strings;
 
 pub use engine::{prepare, prepare_any, prepare_sampled, Engine, Params, Prepared};
