@@ -701,6 +701,29 @@ fn saved_test_states_open_and_sound() {
 }
 
 #[test]
+fn wildcard_choke_and_cc120_cc123_release_sustained_notes() {
+    let cases = [
+        ("wildcard NOTE_CHOKE", Send::Choke { time: 0, id: -1, key: -1 }),
+        ("CC 120 All Sound Off", Send::Midi { time: 0, data: [0xb0, 120, 0] }),
+        ("CC 123 All Notes Off", Send::Midi { time: 0, data: [0xb0, 123, 0] }),
+    ];
+    for (label, panic_ev) in cases {
+        let mut r = Rig::new();
+        // Hold sustain pedal, play C4 (released under pedal) and E4 (still held).
+        r.block(&[Send::Midi { time: 0, data: [0xb0, 64, 127] }, on(1, 60, 0.8), on(2, 64, 0.8)]);
+        r.block(&[off(1, 60)]);
+        assert!(r.blocks(20).0 > 0.005, "{label}: sustain holds notes");
+
+        let mut ended = r.block(&[panic_ev]).2;
+        let (_, sleeps, more) = r.blocks(4000);
+        ended.extend(more);
+        assert!(sleeps, "{label}: plugin should release and sleep while sustain was held");
+        assert!(ended.iter().any(|e| e.id == 1), "{label}: sustained note 1 must end");
+        assert!(ended.iter().any(|e| e.id == 2), "{label}: held note 2 must end");
+    }
+}
+
+#[test]
 #[ignore = "regenerates tests/states/0.1.0/*.state"]
 fn generate_0_1_0_states() {
     let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/states/0.1.0");
