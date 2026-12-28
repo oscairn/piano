@@ -14,18 +14,21 @@ use oscairn_plugin::clap_sys::host::clap_host;
 use oscairn_plugin::clap_sys::plugin::{clap_plugin, clap_plugin_descriptor};
 use oscairn_plugin::sys;
 use oscairn_plugin::{Class, Factory};
-use oscairn_sample_io::Found;
+use oscairn_sample_io::{Found, Streamer};
+use oscairn_sample_playback::Streams;
 use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr::{from_ref, null, null_mut};
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The `item-picker`'s id in `Layouts/piano.json`; part of the saved state.
 pub const MODEL_PICKER: &str = "model";
 
 type Tables = Prepared<AnySource>;
+/// A `(Streamer, Streams)` pair handed from the main thread to the audio thread.
+pub type StreamHandle = (Box<Streamer>, Box<Streams>);
 
 /// An installed item, as a state names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +64,11 @@ pub struct Choice {
     rate: AtomicU64,
     next: AtomicPtr<Tables>,
     old: AtomicPtr<Tables>,
+    /// True once a streaming pool has been created for this active session.
+    streaming: AtomicBool,
+    /// Pending stream pool and streamer created on the main thread when switching to a streaming model while active.
+    next_streams: AtomicPtr<Streams>,
+    next_streamer: AtomicPtr<Streamer>,
 }
 
 // SAFETY: `host` is only used by main-thread calls; the pointers are owned boxes, moved whole by atomic swaps.
@@ -76,7 +84,16 @@ thread_local! {
 impl Choice {
     fn new(host: *const clap_host) -> Choice {
         let chosen = Mutex::new(Chosen::oscairn());
-        Choice { host, chosen, rate: AtomicU64::new(0), next: AtomicPtr::new(null_mut()), old: AtomicPtr::new(null_mut()) }
+        Choice {
+            host,
+            chosen,
+            rate: AtomicU64::new(0),
+            next: AtomicPtr::new(null_mut()),
+            old: AtomicPtr::new(null_mut()),
+            streaming: AtomicBool::new(false),
+            next_streams: AtomicPtr::new(null_mut()),
+            next_streamer: AtomicPtr::new(null_mut()),
+        }
     }
     /// The instance's Choice, inside `init`; its own outside.
     pub fn current() -> Arc<Choice> {
@@ -97,31 +114,69 @@ impl Choice {
     /// [main-thread] Plays `chosen`: from the next block when active, else from the activation.
     pub fn choose(&self, chosen: Chosen) {
         let rate = f64::from_bits(self.rate.load(Relaxed));
+        let needs_stream = chosen.samples.as_ref().is_some_and(SampleBank::has_streams);
+        if rate > 0.0 && needs_stream && !self.streaming.load(Acquire) {
+            if let Ok((streamer, streams)) = Streamer::new() {
+                // Publish `next_streamer` before `next_streams` so `take_streamer` sees both atomically.
+                free_ptr(self.next_streamer.swap(Box::into_raw(Box::new(streamer)), AcqRel));
+                free_ptr(self.next_streams.swap(Box::into_raw(Box::new(streams)), AcqRel));
+                self.streaming.store(true, Release);
+            }
+        }
         let next = if rate > 0.0 { Box::into_raw(prepare_any(&chosen.model, chosen.source, chosen.samples.clone(), rate)) } else { null_mut() };
         *self.chosen() = chosen;
         free(self.next.swap(next, AcqRel));
         self.collect();
     }
-    /// [main-thread] The chosen model for an instance about to play at `rate`.
-    pub fn activate(&self, rate: f64) -> Box<Tables> {
+    /// [main-thread] The chosen model for an instance about to play at `rate`, plus a streaming pool if needed.
+    pub fn activate(&self, rate: f64) -> (Box<Tables>, Option<StreamHandle>) {
         self.deactivate();
         self.rate.store(rate.to_bits(), Relaxed);
         let c = self.chosen();
-        prepare_any(&c.model, c.source, c.samples.clone(), rate)
+        let tables = prepare_any(&c.model, c.source, c.samples.clone(), rate);
+        let streaming = if c.samples.as_ref().is_some_and(SampleBank::has_streams) {
+            Streamer::new().ok().map(|(streamer, streams)| {
+                self.streaming.store(true, Release);
+                (Box::new(streamer), Box::new(streams))
+            })
+        } else {
+            None
+        };
+        (tables, streaming)
     }
     /// [main-thread] Bytes of PCM sample buffers held by the chosen model.
     pub fn sample_bytes(&self) -> u64 {
         self.chosen().samples.as_ref().map_or(0, SampleBank::bytes)
     }
+    /// [main-thread] True if this instance currently has or will need a stream ring pool.
+    pub fn uses_streaming(&self) -> bool {
+        self.streaming.load(Relaxed) || self.chosen().samples.as_ref().is_some_and(SampleBank::has_streams)
+    }
     /// [main-thread]
     pub fn deactivate(&self) {
         self.rate.store(0, Relaxed);
+        self.streaming.store(false, Release);
         free(self.next.swap(null_mut(), AcqRel));
+        free_ptr(self.next_streams.swap(null_mut(), AcqRel));
+        free_ptr(self.next_streamer.swap(null_mut(), AcqRel));
         self.collect();
     }
     /// [main-thread] Frees what the audio thread is done with.
     pub fn collect(&self) {
         free(self.old.swap(null_mut(), AcqRel));
+    }
+    /// [audio-thread] Pending stream pool and streamer created when switching to a streaming model while active.
+    pub fn take_streamer(&self) -> Option<StreamHandle> {
+        let streams = self.next_streams.swap(null_mut(), AcqRel);
+        if streams.is_null() {
+            return None;
+        }
+        let streamer = self.next_streamer.swap(null_mut(), AcqRel);
+        if streamer.is_null() {
+            return None;
+        }
+        // SAFETY: `choose` created both with `Box::into_raw` and published them before `streaming` was set.
+        Some(unsafe { (Box::from_raw(streamer), Box::from_raw(streams)) })
     }
     /// [audio-thread] A model to change to, once the last one given back was collected.
     pub fn take(&self) -> Option<Box<Tables>> {
@@ -231,6 +286,10 @@ impl Drop for Choice {
 }
 
 fn free(p: *mut Tables) {
+    free_ptr(p);
+}
+
+fn free_ptr<T>(p: *mut T) {
     if !p.is_null() {
         // SAFETY: made with Box::into_raw, and swapped out of the place it was in, so no one else has it.
         drop(unsafe { Box::from_raw(p) });

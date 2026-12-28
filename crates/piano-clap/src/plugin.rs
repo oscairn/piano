@@ -6,6 +6,8 @@ use crate::{model, params};
 use oscairn_piano_core::{AnySource, Engine, Prepared, FIRST_KEY, KEYS, MAX_POLYPHONY};
 use oscairn_plugin::clap_sys::events::CLAP_NOTE_EXPRESSION_VOLUME;
 use oscairn_plugin::{Asset, AudioPort, Block, Descriptor, Event, Host, Memory, Note, NotePort, Param, Params, Plugin, Status, VoiceContext, VoiceNote};
+use oscairn_sample_io::Streamer;
+use oscairn_sample_playback::stream::POOL_BYTES;
 use serde_json::{json, Value};
 use std::ffi::CStr;
 use std::sync::Arc;
@@ -20,6 +22,8 @@ pub struct Piano {
     choice: Arc<Choice>,
     /// While active.
     engine: Option<Box<Engine<AnySource>>>,
+    /// Shared I/O streamer handle, created only when a streaming model is active.
+    streamer: Option<Box<Streamer>>,
     /// The host's note of each sounding voice slot.
     notes: [Option<Note>; MAX_POLYPHONY],
 }
@@ -86,14 +90,23 @@ impl Plugin for Piano {
     const HONORS_VOLUME: bool = true;
 
     fn new(host: Host) -> Piano {
-        Piano { host, choice: Choice::current(), engine: None, notes: [None; MAX_POLYPHONY] }
+        Piano { host, choice: Choice::current(), engine: None, streamer: None, notes: [None; MAX_POLYPHONY] }
     }
     fn activate(&mut self, rate: f64, _max_frames: u32) {
         self.notes = [None; MAX_POLYPHONY];
-        self.engine = Some(Box::new(Engine::new(self.choice.activate(rate))));
+        let (tables, streaming) = self.choice.activate(rate);
+        let mut engine = Box::new(Engine::new(tables));
+        if let Some((streamer, streams)) = streaming {
+            engine.set_streams(streams);
+            self.streamer = Some(streamer);
+        } else {
+            self.streamer = None;
+        }
+        self.engine = Some(engine);
     }
     fn deactivate(&mut self) {
         self.engine = None;
+        self.streamer = None;
         self.choice.deactivate();
     }
     fn reset(&mut self) {
@@ -146,6 +159,12 @@ impl Plugin for Piano {
     fn render(&mut self, block: &mut Block) {
         let _ftz = Ftz::new();
         let Some(engine) = self.engine.as_deref_mut() else { return };
+        if self.streamer.is_none() {
+            if let Some((streamer, streams)) = self.choice.take_streamer() {
+                engine.set_streams(streams);
+                self.streamer = Some(streamer);
+            }
+        }
         if !engine.is_changing() {
             if let Some(model) = self.choice.take() {
                 engine.set_model(model);
@@ -155,6 +174,11 @@ impl Plugin for Piano {
         let mut ended = [None; MAX_POLYPHONY];
         if let Some([left, right]) = block.outputs::<2>(0) {
             engine.render(&p, left, right, |slot, at| ended[slot] = Some(at as u32));
+        }
+        if engine.take_stream_wake() {
+            if let Some(streamer) = &self.streamer {
+                streamer.wake();
+            }
         }
         for (note, at) in self.notes.iter_mut().zip(ended) {
             if let (Some(at), Some(note)) = (at, at.and_then(|_| note.take())) {
@@ -206,8 +230,9 @@ impl Plugin for Piano {
         }
     }
     fn memory(&self, _rate: f64, _max_frames: u32) -> Option<Memory> {
-        // The tables twice, for a model changing while it plays.
-        let bytes = size_of::<Self>() + Engine::<AnySource>::BYTES + 2 * Prepared::<AnySource>::BYTES;
+        // The tables twice, for a model changing while it plays, plus the stream ring pool when streaming.
+        let pool = if self.streamer.is_some() || self.choice.uses_streaming() { POOL_BYTES } else { 0 };
+        let bytes = size_of::<Self>() + Engine::<AnySource>::BYTES + 2 * Prepared::<AnySource>::BYTES + pool;
         Some(Memory { shared_bytes: 0, context_bytes: bytes as u64, asset_bytes: self.choice.sample_bytes() })
     }
 

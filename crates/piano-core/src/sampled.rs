@@ -8,11 +8,16 @@ use crate::source::{Source, Strike};
 use crate::strings::{Modeled, StringTables};
 use crate::{FIRST_KEY, KEYS, MAX_POLYPHONY};
 use alloc::boxed::Box;
-use alloc::vec;
+use alloc::collections::BTreeSet;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::f64::consts::LN_10;
-use oscairn_sample_playback::view::GUARD_PRE;
-use oscairn_sample_playback::SampleView;
+use oscairn_sample_playback::interp::{Hermite, Interpolator};
+use oscairn_sample_playback::reader::{Reader, Window};
+use oscairn_sample_playback::simd::Vf;
+use oscairn_sample_playback::stream::{OfflineSwitch, Streams, MARGIN};
+use oscairn_sample_playback::view::{GUARD_PRE, OVERREAD};
+use oscairn_sample_playback::{Heads, SampleView, PIECE};
 
 /// Which backend a model uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,9 +70,21 @@ pub struct SampleBank {
 }
 
 impl SampleBank {
-    /// Total bytes of PCM sample buffers held in memory.
+    /// Total bytes of unique PCM sample buffers held in memory.
     pub fn bytes(&self) -> u64 {
-        self.samples.iter().flat_map(SampleView::buffers).map(|b| b.len() as u64 * 2).sum()
+        let mut seen = BTreeSet::new();
+        let mut total = 0u64;
+        for buf in self.samples.iter().flat_map(SampleView::buffers) {
+            if seen.insert(Arc::as_ptr(buf) as usize) {
+                total += buf.len() as u64 * 2;
+            }
+        }
+        total
+    }
+
+    /// True if any sample view in this bank streams from disk.
+    pub fn has_streams(&self) -> bool {
+        self.samples.iter().any(SampleView::streams)
     }
 
     /// Selects the best region for `midi` (0..=127), `vel` (1..=127), and soft pedal state.
@@ -124,14 +141,22 @@ impl SampleTables {
     }
 }
 
-#[derive(Clone, Copy)]
+/// Scratch lane index in [`Sampled::heads`] (4 lanes past `0..MAX_POLYPHONY`).
+const SCRATCH: usize = MAX_POLYPHONY;
+/// Frames in the RAM-resident scratch window: covers `PIECE` frames at `MAX_STEP` plus Hermite taps.
+const RAM_WINDOW_FRAMES: usize = PIECE * (MAX_STEP as usize + 1) + 64;
+/// Float count of the RAM-resident scratch window (stereo + SIMD overread).
+const RAM_WINDOW_LEN: usize = RAM_WINDOW_FRAMES * 2 + OVERREAD as usize;
+
 struct Slot {
     active: bool,
     fading: bool,
+    streaming: bool,
     sample: u16,
-    frame: u32,
-    frac: f32,
-    step: f32,
+    channels: u8,
+    step_f32: f32,
+    step_fp: i64,
+    start: u32,
     end: u32,
     loop_start: u32,
     loop_end: u32,
@@ -143,112 +168,254 @@ struct Slot {
     fade_step: f32,
     lp_state: f32,
     lp_alpha: f32,
+    reader: Reader,
 }
 
-const EMPTY_SLOT: Slot = Slot {
-    active: false,
-    fading: false,
-    sample: 0,
-    frame: 0,
-    frac: 0.0,
-    step: 1.0,
-    end: 0,
-    loop_start: 0,
-    loop_end: 0,
-    looped: false,
-    gain: 0.0,
-    env: 0.0,
-    decay_factor: 1.0,
-    fade: 1.0,
-    fade_step: 0.0,
-    lp_state: 0.0,
-    lp_alpha: 1.0,
-};
+impl Slot {
+    fn empty() -> Self {
+        Self {
+            active: false,
+            fading: false,
+            streaming: false,
+            sample: 0,
+            channels: 1,
+            step_f32: 1.0,
+            step_fp: 1 << 32,
+            start: 0,
+            end: 0,
+            loop_start: 0,
+            loop_end: 0,
+            looped: false,
+            gain: 0.0,
+            env: 0.0,
+            decay_factor: 1.0,
+            fade: 1.0,
+            fade_step: 0.0,
+            lp_state: 0.0,
+            lp_alpha: 1.0,
+            reader: Reader::default(),
+        }
+    }
 
-/// 4-point Catmull-Rom cubic Hermite interpolation.
+    fn stop(&mut self, streams: Option<&mut Streams>) {
+        if let Some(streams) = streams {
+            self.reader.stop(streams);
+        }
+        self.reader = Reader::default();
+        self.streaming = false;
+        self.active = false;
+    }
+}
+
+/// Fills `ram_window` for virtual frames `lo..=hi` from a RAM-resident `SampleView` and returns the base pointer
+/// (`base + x * C` addresses virtual frame `x`).
 #[inline]
-fn cubic(y: [f32; 4], t: f32) -> f32 {
-    let a = -0.5 * y[0] + 1.5 * y[1] - 1.5 * y[2] + 0.5 * y[3];
-    let b = y[0] - 2.5 * y[1] + 2.0 * y[2] - 0.5 * y[3];
-    let c = -0.5 * y[0] + 0.5 * y[2];
-    ((a * t + b) * t + c) * t + y[1]
+fn fill_ram_window<const C: usize>(data: &[i16], slot: &Slot, lo: i64, hi: i64, ram_window: &mut [f32; RAM_WINDOW_LEN]) -> *const f32 {
+    let start = i64::from(slot.start);
+    let end = i64::from(slot.end);
+    let loop_start = i64::from(slot.loop_start);
+    let loop_end = i64::from(slot.loop_end);
+    let loop_len = loop_end - loop_start;
+    let guard_pre = i64::from(GUARD_PRE);
+    let data_frames = (data.len() / C) as i64;
+    let mut dst = 0usize;
+    for x in lo..=hi {
+        let mut fx = x + start;
+        if slot.looped && fx >= loop_end {
+            fx = loop_start + (fx - loop_start) % loop_len;
+        }
+        let sample_frame = fx + guard_pre;
+        if (!slot.looped && fx >= end) || sample_frame < 0 || sample_frame >= data_frames {
+            for ch in 0..C {
+                ram_window[dst + ch] = 0.0;
+            }
+        } else {
+            let idx = sample_frame as usize * C;
+            for ch in 0..C {
+                ram_window[dst + ch] = f32::from(data[idx + ch]);
+            }
+        }
+        dst += C;
+    }
+    ram_window.as_ptr().wrapping_offset(-(lo as isize) * C as isize)
 }
 
 /// Multi-velocity sample playback source for `"sampled"` and `"hybrid"` piano models.
 pub struct Sampled {
     slots: Box<[Slot]>,
+    streams: Option<Box<Streams>>,
+    heads: Box<Heads<{ MAX_POLYPHONY + 4 }>>,
+    stream_window: Box<Window>,
+    ram_window: Box<[f32; RAM_WINDOW_LEN]>,
+}
+
+impl Drop for Sampled {
+    fn drop(&mut self) {
+        if let Some(streams) = self.streams.as_deref_mut() {
+            for slot in self.slots.iter_mut() {
+                slot.reader.stop(streams);
+            }
+        }
+    }
 }
 
 impl Sampled {
-    pub const HEAP: usize = MAX_POLYPHONY * size_of::<Slot>();
+    pub const HEAP: usize =
+        MAX_POLYPHONY * size_of::<Slot>() + size_of::<Heads<{ MAX_POLYPHONY + 4 }>>() + size_of::<Window>() + size_of::<[f32; RAM_WINDOW_LEN]>();
 
-    fn render_slot(slot: &mut Slot, bank: &SampleBank, damping: f32, out: &mut [f32]) -> bool {
-        if !slot.active {
-            return false;
+    /// Attaches a stream ring pool for disk-streamed sample views.
+    pub fn set_streams(&mut self, streams: Box<Streams>) {
+        if let Some(old) = self.streams.as_deref_mut() {
+            for slot in self.slots.iter_mut() {
+                slot.stop(Some(old));
+            }
         }
-        let Some(view) = bank.samples.get(usize::from(slot.sample)) else {
-            slot.active = false;
-            return false;
-        };
-        let Some(data) = view.buffers().next() else {
-            slot.active = false;
-            return false;
-        };
-        let c = usize::from(view.channels());
-        let total = view.frames();
-        let end = if slot.end == 0 || slot.end > total { total } else { slot.end };
-        let looped = slot.looped && slot.loop_end > slot.loop_start && slot.loop_end <= end;
-        let step = slot.step;
+        self.streams = Some(streams);
+    }
+
+    /// True if any stream ring changed since the last call and the caller should wake its I/O thread.
+    #[inline]
+    pub fn take_stream_wake(&mut self) -> bool {
+        self.streams.as_deref_mut().is_some_and(Streams::take_wake)
+    }
+
+    /// Returns an offline render switch if a stream pool is attached.
+    pub fn offline_switch(&self) -> Option<OfflineSwitch> {
+        self.streams.as_deref().map(Streams::offline_switch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_piece<const C: usize>(
+        slot_idx: usize,
+        slot: &mut Slot,
+        view: &SampleView,
+        streams: &mut Option<Box<Streams>>,
+        heads: &mut Heads<{ MAX_POLYPHONY + 4 }>,
+        stream_window: &mut Window,
+        ram_window: &mut [f32; RAM_WINDOW_LEN],
+        damping: f32,
+        out: &mut [f32],
+    ) {
+        let n = out.len();
+        if n == 0 || !slot.active {
+            return;
+        }
+        if !slot.looped && (heads.position(slot_idx) >> 32) >= i64::from(slot.end) {
+            slot.stop(streams.as_deref_mut());
+            return;
+        }
+        if slot.streaming && slot.reader.ended() {
+            slot.stop(streams.as_deref_mut());
+            return;
+        }
+
+        heads.copy(SCRATCH, slot_idx);
+        let mut bases = [core::ptr::null(); 4];
+        bases[1] = heads.idle::<C>(SCRATCH + 1);
+        bases[2] = heads.idle::<C>(SCRATCH + 2);
+        bases[3] = heads.idle::<C>(SCRATCH + 3);
+
+        if slot.streaming {
+            let Some(st) = streams.as_deref_mut() else {
+                slot.stop(None);
+                return;
+            };
+            bases[0] = heads.feed::<Hermite, C>(SCRATCH, &mut slot.reader, st, n, stream_window);
+            if slot.reader.late() {
+                slot.reader.give_up();
+                if !slot.fading {
+                    slot.fading = true;
+                    let fade_frames = (MARGIN as f32 / (2.0 * slot.step_f32.max(1.0))).clamp(16.0, 256.0);
+                    slot.fade_step = slot.fade / fade_frames;
+                }
+            }
+        } else {
+            let Some(data) = view.buffers().next() else {
+                slot.stop(streams.as_deref_mut());
+                return;
+            };
+            let pos = heads.position(SCRATCH);
+            let last = pos + (n as i64 - 1) * slot.step_fp;
+            let lo = (pos >> 32) - Hermite::BEHIND as i64;
+            let hi = (last >> 32) + Hermite::AHEAD as i64;
+            bases[0] = fill_ram_window::<C>(data, slot, lo, hi, ram_window);
+        }
+
+        let mut interp_out = [[Vf::zero(); PIECE]; C];
+        // SAFETY: `bases[0]` covers `[lo, hi]` for `n <= PIECE` frames and `Hermite` taps; `bases[1..4]` are idle.
+        unsafe {
+            heads.fetch::<Hermite, C>(SCRATCH, n, &bases, || Vf::splat(1.0 / 32768.0), &mut interp_out);
+        }
+        heads.copy(slot_idx, SCRATCH);
+
         let damp = damping * slot.decay_factor;
         let alpha = slot.lp_alpha;
         let mut lp = slot.lp_state;
 
-        for dst in out.iter_mut() {
-            if !looped && slot.frame >= end {
-                slot.active = false;
-                break;
-            }
+        for (i, dst) in out.iter_mut().enumerate() {
             if slot.fading {
                 slot.fade -= slot.fade_step;
                 if slot.fade <= 0.0 {
                     slot.fade = 0.0;
-                    slot.active = false;
+                    slot.stop(streams.as_deref_mut());
                     break;
                 }
             }
             slot.env *= damp;
             if slot.env < SILENT {
-                slot.active = false;
+                slot.stop(streams.as_deref_mut());
                 break;
             }
-            let at = |k: u32| -> f32 {
-                let mut x = slot.frame + k;
-                if looped && x > slot.loop_end {
-                    x = slot.loop_start + 1 + (x - slot.loop_end - 1) % (slot.loop_end - slot.loop_start);
-                }
-                let idx = (GUARD_PRE as usize - 1 + x as usize) * c;
-                if c == 2 {
-                    0.5 * (f32::from(data[idx]) + f32::from(data[idx + 1])) * (1.0 / 32768.0)
-                } else {
-                    f32::from(data[idx]) * (1.0 / 32768.0)
-                }
-            };
-            let mut s = cubic([at(0), at(1), at(2), at(3)], slot.frac);
+            let mut s = if C == 2 { 0.5 * (interp_out[0][i].to_array()[0] + interp_out[1][i].to_array()[0]) } else { interp_out[0][i].to_array()[0] };
             if alpha < 1.0 {
                 lp += (s - lp) * alpha;
                 s = lp;
             }
             *dst += s * slot.gain * slot.env * slot.fade;
-
-            slot.frac += step;
-            let whole = slot.frac as u32;
-            slot.frac -= whole as f32;
-            slot.frame += whole;
-            if looped && slot.frame >= slot.loop_end {
-                slot.frame = slot.loop_start + (slot.frame - slot.loop_end) % (slot.loop_end - slot.loop_start);
-            }
         }
         slot.lp_state = lp;
+    }
+
+    fn render_slot(&mut self, slot_idx: usize, bank: &SampleBank, damping: f32, out: &mut [f32]) -> bool {
+        let slot = &mut self.slots[slot_idx];
+        if !slot.active {
+            return false;
+        }
+        let Some(view) = bank.samples.get(usize::from(slot.sample)) else {
+            slot.stop(self.streams.as_deref_mut());
+            return false;
+        };
+        let channels = slot.channels;
+        for chunk in out.chunks_mut(PIECE) {
+            if !slot.active {
+                break;
+            }
+            if channels == 2 {
+                Self::render_piece::<2>(
+                    slot_idx,
+                    slot,
+                    view,
+                    &mut self.streams,
+                    &mut self.heads,
+                    &mut self.stream_window,
+                    &mut self.ram_window,
+                    damping,
+                    chunk,
+                );
+            } else {
+                Self::render_piece::<1>(
+                    slot_idx,
+                    slot,
+                    view,
+                    &mut self.streams,
+                    &mut self.heads,
+                    &mut self.stream_window,
+                    &mut self.ram_window,
+                    damping,
+                    chunk,
+                );
+            }
+        }
         slot.active
     }
 }
@@ -257,14 +424,23 @@ impl Source for Sampled {
     type Tables = SampleTables;
 
     fn new() -> Sampled {
-        Sampled { slots: vec![EMPTY_SLOT; MAX_POLYPHONY].into_boxed_slice() }
+        let slots = (0..MAX_POLYPHONY).map(|_| Slot::empty()).collect::<Vec<_>>().into_boxed_slice();
+        Sampled {
+            slots,
+            streams: None,
+            heads: Box::new(Heads::default()),
+            stream_window: Box::new(Window::default()),
+            ram_window: Box::new([0.0; RAM_WINDOW_LEN]),
+        }
     }
 
     fn polyphonic_keys(_tables: &SampleTables) -> bool {
         true
     }
 
-    fn strike(&mut self, slot: usize, key: usize, tables: &SampleTables, strike: &Strike) {
+    fn strike(&mut self, slot_idx: usize, key: usize, tables: &SampleTables, strike: &Strike) {
+        self.slots[slot_idx].stop(self.streams.as_deref_mut());
+
         let midi = FIRST_KEY + key as u8;
         let vel = ((strike.touch * 127.0) + 0.5) as i32;
         let vel = vel.clamp(1, 127) as u8;
@@ -272,11 +448,9 @@ impl Source for Sampled {
         let Some(region) = tables.bank.select(midi, vel, use_soft_layer) else { return };
         let Some(view) = tables.bank.samples.get(usize::from(region.sample)) else { return };
 
-        let slot = &mut self.slots[slot];
-
         let semitones = f32::from(midi) - f32::from(region.root) + f32::from(region.transpose) + region.tune_cents * 0.01;
         let pitch = exp2f(semitones / 12.0) * strike.tune;
-        let step = (pitch * view.rate() / tables.rate).clamp(0.01, MAX_STEP);
+        let step_f32 = (pitch * view.rate() / tables.rate).clamp(0.01, MAX_STEP);
 
         // Smooth velocity scaling within the matched layer.
         let vel_norm = (f32::from(vel) / f32::from(region.vel_hi.max(1))).clamp(0.05, 1.0);
@@ -306,21 +480,42 @@ impl Source for Sampled {
             1.0
         };
 
-        let total = view.frames();
-        let start = region.start.min(total.saturating_sub(1));
-        let end = if region.end == 0 || region.end > total { total } else { region.end };
+        self.heads.start(slot_idx);
+        self.heads.set_step(slot_idx, f64::from(step_f32), 0, true);
+        let step_fp = (f64::from(step_f32) * 4_294_967_296.0 + 0.5) as i64;
 
-        *slot = Slot {
+        let (streaming, reader, start, end, looped) = if view.streams() {
+            let reader = self.streams.as_deref_mut().and_then(|streams| {
+                // SAFETY: `view` lives in `Prepared::notes` and stays in place until `on_model_change` or `reset`
+                // stops and clears all readers.
+                unsafe { Reader::start(view, streams) }
+            });
+            match reader {
+                Some(r) => (true, r, 0, view.frames(), view.looped().is_some()),
+                // Pool exhausted or no stream pool attached: play the resident head cleanly.
+                None => (false, Reader::default(), 0, view.head(), false),
+            }
+        } else {
+            let total = view.frames();
+            let start = region.start.min(total.saturating_sub(1));
+            let end = if region.end == 0 || region.end > total { total } else { region.end };
+            let looped = region.looped && region.loop_end > region.loop_start && region.loop_end <= end;
+            (false, Reader::default(), start, end, looped)
+        };
+
+        self.slots[slot_idx] = Slot {
             active: true,
             fading: false,
+            streaming,
             sample: region.sample,
-            frame: start,
-            frac: 0.0,
-            step,
+            channels: view.channels(),
+            step_f32,
+            step_fp,
+            start,
             end,
             loop_start: region.loop_start,
             loop_end: region.loop_end,
-            looped: region.looped,
+            looped,
             gain: level,
             env: 1.0,
             decay_factor,
@@ -328,25 +523,37 @@ impl Source for Sampled {
             fade_step: 0.0,
             lp_state: 0.0,
             lp_alpha,
+            reader,
         };
     }
 
     fn render(&mut self, slot: usize, _key: usize, tables: &SampleTables, damping: f32, _unheard: f32, out: &mut [f32], _knock: &mut [f32]) -> bool {
-        Self::render_slot(&mut self.slots[slot], &tables.bank, damping, out)
+        self.render_slot(slot, &tables.bank, damping, out)
     }
 
     fn scale(&mut self, slot: usize, gain: f32) {
-        let s = &mut self.slots[slot];
         if gain == 0.0 {
-            s.active = false;
-            s.env = 0.0;
+            self.slots[slot].stop(self.streams.as_deref_mut());
+            self.slots[slot].env = 0.0;
         } else {
-            s.env *= gain;
+            self.slots[slot].env *= gain;
         }
     }
 
     fn reset(&mut self) {
-        self.slots.fill(EMPTY_SLOT);
+        let streams = self.streams.as_deref_mut();
+        match streams {
+            Some(streams) => {
+                for slot in self.slots.iter_mut() {
+                    slot.stop(Some(streams));
+                }
+            }
+            None => {
+                for slot in self.slots.iter_mut() {
+                    slot.stop(None);
+                }
+            }
+        }
     }
 
     fn on_model_change(&mut self) {
@@ -379,6 +586,22 @@ pub struct AnySource {
 
 impl AnySource {
     pub const HEAP: usize = Modeled::HEAP + Sampled::HEAP;
+
+    /// Attaches a stream ring pool for disk-streamed sample views.
+    pub fn set_streams(&mut self, streams: Box<Streams>) {
+        self.sampled.set_streams(streams);
+    }
+
+    /// True if any stream ring changed since the last call and the caller should wake its I/O thread.
+    #[inline]
+    pub fn take_stream_wake(&mut self) -> bool {
+        self.sampled.take_stream_wake()
+    }
+
+    /// Returns an offline render switch if a stream pool is attached.
+    pub fn offline_switch(&self) -> Option<OfflineSwitch> {
+        self.sampled.offline_switch()
+    }
 }
 
 impl Source for AnySource {

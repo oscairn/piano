@@ -15,6 +15,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use core::f64::consts::{LN_10, TAU};
 use core::ops::Range;
+use oscairn_sample_playback::stream::{OfflineSwitch, Streams};
 
 /// The open strings: eight modes a key, sixteen below the first key that has only eight. They run at half the rate: a
 /// string only ever sounds as the other strings move it, quietly, so it needs none of the highest partials.
@@ -449,9 +450,43 @@ impl Engine<Modeled> {
     pub const BYTES: usize = size_of::<Self>() + MAX_POLYPHONY * size_of::<VoiceSlot>() + KEYS * CHUNK * size_of::<f32>() + Modeled::HEAP + Sampled::HEAP;
 }
 
+impl Engine<Sampled> {
+    /// Attaches a stream ring pool for disk-streamed sample views.
+    pub fn set_streams(&mut self, streams: Box<Streams>) {
+        self.source.set_streams(streams);
+    }
+
+    /// True if any stream ring changed since the last call and the caller should wake its I/O thread.
+    #[inline]
+    pub fn take_stream_wake(&mut self) -> bool {
+        self.source.take_stream_wake()
+    }
+
+    /// Returns an offline render switch if a stream pool is attached.
+    pub fn offline_switch(&self) -> Option<OfflineSwitch> {
+        self.source.offline_switch()
+    }
+}
+
 impl Engine<AnySource> {
     /// The memory [`Engine::new`] allocates, with the engine itself.
     pub const BYTES: usize = size_of::<Self>() + MAX_POLYPHONY * size_of::<VoiceSlot>() + KEYS * CHUNK * size_of::<f32>() + AnySource::HEAP + Sampled::HEAP;
+
+    /// Attaches a stream ring pool for disk-streamed sample views.
+    pub fn set_streams(&mut self, streams: Box<Streams>) {
+        self.source.set_streams(streams);
+    }
+
+    /// True if any stream ring changed since the last call and the caller should wake its I/O thread.
+    #[inline]
+    pub fn take_stream_wake(&mut self) -> bool {
+        self.source.take_stream_wake()
+    }
+
+    /// Returns an offline render switch if a stream pool is attached.
+    pub fn offline_switch(&self) -> Option<OfflineSwitch> {
+        self.source.offline_switch()
+    }
 }
 
 impl<S: Source> Engine<S> {

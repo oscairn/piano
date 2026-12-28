@@ -743,3 +743,430 @@ fn generate_0_1_0_states() {
         std::fs::write(out.join(name), bytes).unwrap();
     }
 }
+
+/// Serializes tests that inspect or mutate process-global `oscairn_sample_io::hooks`.
+static STREAM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct StallGuard;
+impl StallGuard {
+    fn on() -> Self {
+        oscairn_sample_io::hooks::stall(true);
+        Self
+    }
+}
+impl Drop for StallGuard {
+    fn drop(&mut self) {
+        oscairn_sample_io::hooks::stall(false);
+    }
+}
+
+/// Encodes stereo 48 kHz 16-bit interleaved PCM into verbatim 256-sample FLAC blocks.
+fn encode_verbatim_flac_stereo(pcm: &[i16]) -> (Vec<u8>, Vec<u32>) {
+    use samplepack::flac;
+    let mut data = Vec::new();
+    let mut table = vec![0u32];
+    for (idx, chunk) in pcm.chunks(256 * 2).enumerate() {
+        // 256 samples (bcode=8), 48 kHz (rcode=10), independent stereo (ch=1), 16-bit (4).
+        let mut frame = vec![0xFF, 0xF8, (8 << 4) | 10, (1 << 4) | (4 << 1)];
+        let mut num = [0u8; 7];
+        let nlen = flac::coded_number(idx as u32, &mut num);
+        frame.extend_from_slice(&num[..nlen]);
+        frame.push(flac::crc8(&frame));
+        for ch in 0..2 {
+            frame.push(0x02);
+            for pair in chunk.chunks_exact(2) {
+                frame.extend_from_slice(&pair[ch].to_be_bytes());
+            }
+        }
+        let crc = flac::crc16(&frame);
+        frame.extend_from_slice(&crc.to_be_bytes());
+        data.extend_from_slice(&frame);
+        table.push(data.len() as u32);
+    }
+    (data, table)
+}
+
+/// Encodes `blocks * 1024` mono 48 kHz samples as constant-subframe FLAC blocks (tiny on disk, huge decoded PCM).
+fn encode_constant_flac_blocks(blocks: usize, amp: i16) -> (Vec<u8>, Vec<u32>) {
+    use samplepack::flac;
+    let mut data = Vec::new();
+    let mut table = vec![0u32];
+    for idx in 0..blocks {
+        // 1024 samples (bcode=10), 48 kHz (rcode=10), mono (0), 16-bit (4).
+        let mut frame = vec![0xFF, 0xF8, (10 << 4) | 10, 4 << 1];
+        let mut num = [0u8; 7];
+        let nlen = flac::coded_number(idx as u32, &mut num);
+        frame.extend_from_slice(&num[..nlen]);
+        frame.push(flac::crc8(&frame));
+        // Constant subframe (0x00) with alternating sign per block so audio is an audible square wave.
+        frame.push(0x00);
+        let sample = if idx % 2 == 0 { amp } else { -amp };
+        frame.extend_from_slice(&sample.to_be_bytes());
+        let crc = flac::crc16(&frame);
+        frame.extend_from_slice(&crc.to_be_bytes());
+        data.extend_from_slice(&frame);
+        table.push(data.len() as u32);
+    }
+    (data, table)
+}
+
+#[test]
+fn streamed_playback_is_bit_exact_with_ram_resident() {
+    let _guard = STREAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = Folder::new("stream-bit-exact");
+
+    // 32,768 frames (~683 ms at 48 kHz) > 250 ms preload head (12,000 frames).
+    let mono_pcm: Vec<i16> = (0..32_768)
+        .map(|i| {
+            let t = i as f64 / 48_000.0;
+            let sig = 0.6 * (std::f64::consts::TAU * 220.0 * t).sin() + 0.3 * (std::f64::consts::TAU * 554.37 * t).sin();
+            (sig * (-t * 1.2).exp() * 26_000.0) as i16
+        })
+        .collect();
+    let stereo_pcm: Vec<i16> = (0..32_768)
+        .flat_map(|i| {
+            let t = i as f64 / 48_000.0;
+            let env = (-t * 1.1).exp() * 24_000.0;
+            let l = ((std::f64::consts::TAU * 330.0 * t).sin() * env) as i16;
+            let r = ((std::f64::consts::TAU * 440.0 * t).cos() * env) as i16;
+            [l, r]
+        })
+        .collect();
+
+    // Write a pack with 1 mono sample and 1 stereo sample.
+    let pack_path = folder.0.join("piano.osp");
+    let ids = {
+        use samplepack::pack::{self, IndexEntry, RecordParams, VerifyScratch, PAGE};
+        let mut file = vec![0u8; PAGE];
+        pack::write_pack_header(&mut file).unwrap();
+        let mut vs = VerifyScratch::new();
+        let mut entries = Vec::new();
+        let mut ids = Vec::new();
+
+        let (fd0, tbl0) = encode_verbatim_flac(&mono_pcm);
+        let (fd1, tbl1) = encode_verbatim_flac_stereo(&stereo_pcm);
+        for (ch, frames, fd, tbl) in [(1u8, 32_768u32, fd0, tbl0), (2u8, 32_768u32, fd1, tbl1)] {
+            let p = RecordParams { channels: ch, rate: 48_000, block_size: 256, frames, window: 0, credit: "bit-exact test", frame_data: &fd, table: &tbl };
+            let len = pack::record_len(&p).unwrap();
+            let offset = file.len() as u64;
+            let mut rec = vec![0u8; len];
+            let info = pack::write_record(&p, &mut vs, &mut rec).unwrap();
+            file.extend_from_slice(&rec);
+            entries.push(IndexEntry { id: info.id, offset, length: len as u64, preload: PAGE as u64 });
+            ids.push(info.id);
+        }
+        let tlen = pack::trailer_len(entries.len()).unwrap();
+        let toff = file.len() as u64;
+        let mut trailer = vec![0u8; tlen];
+        pack::write_trailer(&entries, toff, &mut trailer).unwrap();
+        file.extend_from_slice(&trailer);
+        std::fs::write(&pack_path, &file).unwrap();
+        ids
+    };
+
+    // Waveform with mono one-shot (low velocity), stereo one-shot (mid velocity), and looped mono (high velocity).
+    {
+        use samplepack::waveform::{self, KeyBank};
+        let banks = [
+            KeyBank { key_lo: 21, key_hi: 108, vel_lo: 1, vel_hi: 42, root: 60, sample: 0, ..Default::default() },
+            KeyBank { key_lo: 21, key_hi: 108, vel_lo: 43, vel_hi: 84, root: 60, sample: 1, ..Default::default() },
+            KeyBank {
+                key_lo: 21,
+                key_hi: 108,
+                vel_lo: 85,
+                vel_hi: 127,
+                root: 60,
+                sample: 0,
+                loop_mode: 1,
+                loop_start: 16_000,
+                loop_end: 24_000,
+                ..Default::default()
+            },
+        ];
+        let len = waveform::file_len(&banks, &ids).unwrap();
+        let mut buf = vec![0u8; len];
+        waveform::build(&banks, &ids, &mut buf).unwrap();
+        std::fs::write(folder.0.join("notes.owf"), &buf).unwrap();
+    }
+
+    let spec = model::NotesSpec { waveform: model::WaveformRef::Local("notes.owf".into()), pedal_down: false, soft: None };
+    let (ram_bank, _) =
+        model::load_samples_with_policy(&spec, &folder.0, &model::NoResolver, model::LoadPolicy { stream_threshold_bytes: u64::MAX, ..Default::default() })
+            .unwrap();
+    let (stream_bank, _) =
+        model::load_samples_with_policy(&spec, &folder.0, &model::NoResolver, model::LoadPolicy { stream_threshold_bytes: 0, ..Default::default() }).unwrap();
+
+    assert!(!ram_bank.has_streams());
+    assert!(stream_bank.has_streams());
+    assert!(stream_bank.bytes() < ram_bank.bytes());
+
+    let core_model = oscairn_piano_core::Model::oscairn();
+    let mut ram_eng = oscairn_piano_core::Engine::<oscairn_piano_core::AnySource>::new(oscairn_piano_core::prepare_any(
+        &core_model,
+        oscairn_piano_core::SourceKind::Sampled,
+        Some(ram_bank),
+        48_000.0,
+    ));
+    let mut stream_eng = oscairn_piano_core::Engine::<oscairn_piano_core::AnySource>::new(oscairn_piano_core::prepare_any(
+        &core_model,
+        oscairn_piano_core::SourceKind::Sampled,
+        Some(stream_bank),
+        48_000.0,
+    ));
+    let (streamer, streams) = oscairn_sample_io::Streamer::new().unwrap();
+    stream_eng.set_streams(Box::new(streams));
+    stream_eng.offline_switch().unwrap().set(true);
+
+    let params = oscairn_piano_core::Params::default();
+    // Strike mono one-shot (transposed +3 semitones -> fractional step), stereo one-shot (root), and looped mono.
+    for &(key, vel) in &[(63 - 12, 0.25f32), (60 - 12, 0.55f32), (65 - 12, 0.90f32)] {
+        ram_eng.strike(key, vel, &params);
+        stream_eng.strike(key, vel, &params);
+    }
+
+    // Render 36,000 frames (well past the 12,000-frame head, past loop boundary, and past one-shot end).
+    let mut peak = 0.0f32;
+    let mut l_ram = [0.0f32; 128];
+    let mut r_ram = [0.0f32; 128];
+    let mut l_str = [0.0f32; 128];
+    let mut r_str = [0.0f32; 128];
+    for block in 0..282 {
+        ram_eng.render(&params, &mut l_ram, &mut r_ram, |_, _| {});
+        stream_eng.render(&params, &mut l_str, &mut r_str, |_, _| {});
+        if stream_eng.take_stream_wake() {
+            streamer.wake();
+        }
+        assert_eq!(l_ram, l_str, "left channel diverged at block {block}");
+        assert_eq!(r_ram, r_str, "right channel diverged at block {block}");
+        for &s in l_str.iter().chain(&r_str) {
+            peak = peak.max(s.abs());
+        }
+    }
+    assert!(peak > 0.05, "expected non-silent output, got peak={peak}");
+    drop(stream_eng);
+    drop(streamer);
+}
+
+#[test]
+fn short_samples_and_small_banks_stay_ram_resident_with_zero_stream_wakes() {
+    let _guard = STREAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = Folder::new("short-ram-fast-path");
+
+    // Part A: Small bank (<< 64 MiB) stays 100% RAM-resident with zero disk-thread wakeups.
+    let sine = |frames: usize, hz: f64| -> Vec<i16> {
+        (0..frames).map(|i| (0.6 * (std::f64::consts::TAU * hz * i as f64 / 48_000.0).sin() * 24_000.0) as i16).collect()
+    };
+    let ids = write_synthetic_pack(&folder.0.join("small.osp"), &[sine(20_480, 440.0), sine(20_480, 880.0)]);
+    write_synthetic_waveform(&folder.0.join("small.owf"), &ids);
+    let doc_path = folder.0.join("small.json");
+    let text = format!(
+        r#"{{"format": "{}", "version": 1, "info": {{"id": "com.example.smallbank", "name": "Small"}}, "source": "sampled", "notes": {{"waveform": "small.owf"}}}}"#,
+        model::FORMAT
+    );
+    std::fs::write(&doc_path, text).unwrap();
+
+    let (_, bank, _) = model::load(&doc_path, &model::NoResolver).unwrap();
+    assert!(!bank.unwrap().has_streams(), "small bank <= 64 MiB must stay 100% RAM-resident");
+
+    let mut r = Rig::new();
+    let it = item("com.example.smallbank", &"f".repeat(64), &doc_path);
+    r.choose(MODEL_PICKER, model::FORMAT, Some(&it)).unwrap();
+    let wakes_before = oscairn_sample_io::hooks::wakes();
+    let (p0, _, _) = r.block(&[on(1, 69, 0.8)]);
+    let (p1, _, _) = r.blocks(180);
+    assert!(p0.max(p1) > 0.05);
+    assert_eq!(oscairn_sample_io::hooks::wakes(), wakes_before, "RAM-resident bank must trigger zero disk-thread wakeups");
+
+    // Part B: Short samples (< 250 ms preload window) stay RAM-resident even when streaming threshold is 0.
+    let short_dir = folder.0.join("short");
+    std::fs::create_dir_all(&short_dir).unwrap();
+    let short_ids = write_synthetic_pack(&short_dir.join("short.osp"), &[sine(4096, 440.0), sine(4096, 880.0)]);
+    write_synthetic_waveform(&short_dir.join("short.owf"), &short_ids);
+    let spec = model::NotesSpec { waveform: model::WaveformRef::Local("short.owf".into()), pedal_down: false, soft: None };
+    let (short_bank, _) =
+        model::load_samples_with_policy(&spec, &short_dir, &model::NoResolver, model::LoadPolicy { stream_threshold_bytes: 0, ..Default::default() }).unwrap();
+    assert!(!short_bank.has_streams(), "samples shorter than preload window must stay RAM-resident");
+}
+
+#[test]
+fn large_model_over_128_mib_loads_streams_with_no_alloc_and_accurate_memory() {
+    let _guard = STREAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = Folder::new("large-140mib");
+
+    // 140 samples * 524,288 frames * 2 bytes = 140 MiB decoded PCM (> 128 MiB old cap, > 64 MiB stream threshold),
+    // compressed with constant-subframe FLAC so the pack is < 1 MiB on disk and writes/loads in milliseconds.
+    let num_samples = 140usize;
+    let blocks_per_sample = 512usize; // 512 * 1024 = 524,288 frames (~10.9 s at 48 kHz) = 1 MiB decoded PCM each.
+    let frames_per_sample = (blocks_per_sample * 1024) as u32;
+    let pack_path = folder.0.join("grand.osp");
+    let ids = {
+        use samplepack::pack::{self, IndexEntry, RecordParams, VerifyScratch, PAGE};
+        let mut file = vec![0u8; PAGE];
+        pack::write_pack_header(&mut file).unwrap();
+        let mut vs = VerifyScratch::new();
+        let mut entries = Vec::with_capacity(num_samples);
+        let mut ids = Vec::with_capacity(num_samples);
+        for i in 0..num_samples {
+            let amp = 4000 + (i as i16) * 80;
+            let (fd, tbl) = encode_constant_flac_blocks(blocks_per_sample, amp);
+            let p = RecordParams {
+                channels: 1,
+                rate: 48_000,
+                block_size: 1024,
+                frames: frames_per_sample,
+                window: 0,
+                credit: "large 140 MiB test",
+                frame_data: &fd,
+                table: &tbl,
+            };
+            let len = pack::record_len(&p).unwrap();
+            let offset = file.len() as u64;
+            let mut rec = vec![0u8; len];
+            let info = pack::write_record(&p, &mut vs, &mut rec).unwrap();
+            file.extend_from_slice(&rec);
+            entries.push(IndexEntry { id: info.id, offset, length: len as u64, preload: PAGE as u64 });
+            ids.push(info.id);
+        }
+        let tlen = pack::trailer_len(entries.len()).unwrap();
+        let toff = file.len() as u64;
+        let mut trailer = vec![0u8; tlen];
+        pack::write_trailer(&entries, toff, &mut trailer).unwrap();
+        file.extend_from_slice(&trailer);
+        std::fs::write(&pack_path, &file).unwrap();
+        ids
+    };
+
+    // Map all 140 samples across keys 21..=108 (two velocity layers for the first 52 keys, one for the rest).
+    {
+        use samplepack::waveform::{self, KeyBank};
+        let mut banks = Vec::with_capacity(num_samples);
+        for i in 0..num_samples {
+            let key = 21 + (i % 88) as u8;
+            let (vel_lo, vel_hi) = if i < 88 { (1, 63) } else { (64, 127) };
+            banks.push(KeyBank { key_lo: key, key_hi: key, vel_lo, vel_hi, root: key, sample: i as u16, ..Default::default() });
+        }
+        let len = waveform::file_len(&banks, &ids).unwrap();
+        let mut buf = vec![0u8; len];
+        waveform::build(&banks, &ids, &mut buf).unwrap();
+        std::fs::write(folder.0.join("grand.owf"), &buf).unwrap();
+    }
+
+    let doc_path = folder.0.join("grand.json");
+    let text = format!(
+        r#"{{"format": "{}", "version": 1, "info": {{"id": "com.example.grand140", "name": "Grand 140 MiB"}}, "source": "sampled", "notes": {{"waveform": "grand.owf"}}}}"#,
+        model::FORMAT
+    );
+    std::fs::write(&doc_path, text).unwrap();
+
+    // Production `model::load` lifts the 128 MiB decoded PCM cap and keeps only ~250 ms preload heads in RAM.
+    let (_, bank, _) = model::load(&doc_path, &model::NoResolver).unwrap();
+    let bank = bank.unwrap();
+    assert!(bank.has_streams(), "140 MiB model must stream sustain tails");
+    let preload_bytes = bank.bytes();
+    assert!(preload_bytes < 16 << 20, "expected only ~3.5 MiB of 250 ms preload heads, got {preload_bytes} bytes");
+
+    // Preload cap still refuses models whose in-RAM preload heads exceed `max_preload_bytes`.
+    let spec = model::NotesSpec { waveform: model::WaveformRef::Local("grand.owf".into()), pedal_down: false, soft: None };
+    let err = model::load_samples_with_policy(&spec, &folder.0, &model::NoResolver, model::LoadPolicy { max_preload_bytes: 1 << 20, ..Default::default() })
+        .err()
+        .expect("should refuse model exceeding max_preload_bytes");
+    assert!(err.contains("preloaded samples"), "{err}");
+
+    // Load through full CLAP plugin, verify `oscairn.memory`, and play past the 250 ms head with zero audio-thread allocs.
+    let mut r = Rig::new();
+    let mem_before = unsafe {
+        let m = r.h.extension::<sys::oscairn_plugin_memory>(sys::OSCAIRN_EXT_MEMORY).unwrap();
+        let mut info = sys::oscairn_memory_t::default();
+        assert!(m.estimate.unwrap()(r.h.plugin(), 48_000.0, 128, &mut info));
+        info
+    };
+    let it = item("com.example.grand140", &"9".repeat(64), &doc_path);
+    r.choose(MODEL_PICKER, model::FORMAT, Some(&it)).unwrap();
+    let mem_after = unsafe {
+        let m = r.h.extension::<sys::oscairn_plugin_memory>(sys::OSCAIRN_EXT_MEMORY).unwrap();
+        let mut info = sys::oscairn_memory_t::default();
+        assert!(m.estimate.unwrap()(r.h.plugin(), 48_000.0, 128, &mut info));
+        info
+    };
+    assert_eq!(mem_after.asset_bytes, preload_bytes, "oscairn.memory asset_bytes must match preload RAM bytes");
+    assert!(
+        mem_after.context_bytes >= mem_before.context_bytes + oscairn_sample_playback::stream::POOL_BYTES as u64,
+        "context_bytes must account for stream ring pool when streaming"
+    );
+
+    // Strike a note, wait for I/O thread to fill rings, and play 200 blocks (25,600 frames > 12,000-frame head) with no_alloc.
+    let (p_head, _, _) = r.block(&[on(1, 60, 0.8)]);
+    oscairn_sample_io::hooks::settle();
+    let (p_mid, _, _) = r.blocks(100);
+    oscairn_sample_io::hooks::settle();
+    let (p_tail, _, _) = r.blocks(100);
+    assert!(p_head > 0.01 && p_mid > 0.01 && p_tail > 0.01, "expected sustained audio across head and streamed tail: {p_head}, {p_mid}, {p_tail}");
+
+    // Switch back to Oscairn while streaming notes play: zero audio-thread allocations.
+    r.choose(MODEL_PICKER, model::FORMAT, None).unwrap();
+    r.blocks(4);
+    r.h.main_thread();
+}
+
+#[test]
+fn stream_underrun_fades_out_cleanly_without_allocs() {
+    let _guard = STREAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = Folder::new("stream-underrun");
+
+    // 32,768-frame constant-amplitude sine wave (> 12,000-frame preload head).
+    let sine: Vec<i16> = (0..32_768).map(|i| (0.7 * (std::f64::consts::TAU * 440.0 * i as f64 / 48_000.0).sin() * 28_000.0) as i16).collect();
+    let ids = write_synthetic_pack(&folder.0.join("underrun.osp"), &[sine.clone(), sine]);
+    write_synthetic_waveform(&folder.0.join("underrun.owf"), &ids);
+
+    let spec = model::NotesSpec { waveform: model::WaveformRef::Local("underrun.owf".into()), pedal_down: false, soft: None };
+    let (bank, _) =
+        model::load_samples_with_policy(&spec, &folder.0, &model::NoResolver, model::LoadPolicy { stream_threshold_bytes: 0, ..Default::default() }).unwrap();
+    assert!(bank.has_streams());
+
+    let core_model = oscairn_piano_core::Model::oscairn();
+    let mut eng = oscairn_piano_core::Engine::<oscairn_piano_core::AnySource>::new(oscairn_piano_core::prepare_any(
+        &core_model,
+        oscairn_piano_core::SourceKind::Sampled,
+        Some(bank),
+        48_000.0,
+    ));
+    let (streamer, streams) = oscairn_sample_io::Streamer::new().unwrap();
+    eng.set_streams(Box::new(streams));
+
+    // Stall the I/O thread so the ring is empty when playback crosses the 12,000-frame head.
+    let _stall = StallGuard::on();
+    let params = oscairn_piano_core::Params::default();
+    let before = COUNT.with(Cell::get);
+    eng.strike(69 - 12, 0.8, &params);
+    // Release key so once the voice fades out on underrun, Engine reports note_end.
+    eng.set_sustain(1.0, &params);
+    eng.release(69 - 12, &params);
+
+    let mut head_peak = 0.0f32;
+    let mut tail_peak = 0.0f32;
+    let mut ended_count = 0usize;
+    let mut left = [0.0f32; 128];
+    let mut right = [0.0f32; 128];
+    for block in 0..450 {
+        eng.render(&params, &mut left, &mut right, |_, _| ended_count += 1);
+        if eng.take_stream_wake() {
+            streamer.wake();
+        }
+        assert!(left.iter().chain(&right).all(|x| x.is_finite()));
+        let blk_peak = left.iter().chain(&right).fold(0.0f32, |m, x| m.max(x.abs()));
+        if block < 80 {
+            head_peak = head_peak.max(blk_peak);
+        } else if block >= 230 {
+            tail_peak = tail_peak.max(blk_peak);
+        }
+    }
+    let after = COUNT.with(Cell::get);
+    assert_eq!(after, before, "streaming underrun path must not allocate on the audio thread");
+    assert!(head_peak > 0.05, "expected audio during preloaded head, got {head_peak}");
+    assert!(ended_count >= 1, "stalled streaming voice must fade out and end");
+    assert!(tail_peak < 1.0e-5, "expected silence after underrun fade, got {tail_peak}");
+    assert!(eng.is_silent(), "engine should reach idle silence after underrun fade");
+
+    drop(eng);
+    drop(streamer);
+}
