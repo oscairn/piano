@@ -1,74 +1,104 @@
 {
   "format": "oscairn.layout",
-  "version": 1,
-  "screen": {"mode": "full", "min": {"width": 640, "height": 340}},
+  "version": 2,
+  "screen": {
+    "mode": "full",
+    "min": {"width": 960, "height": 540},
+    "grid": {"columns": 12, "rows": 8}
+  },
   "pages": [
     {
-      "id": "piano",
-      "title": "Piano",
+      "id": "overview",
+      "title": "Overview",
       "elements": [
-        {"element": "item-picker", "id": "model", "type": "org.oscairn.piano.model", "label": "Model", "none": "Oscairn", "maxVersion": 2},
-        {"element": "knob", "parameter": {"id": 1}},
-        {"element": "knob", "parameter": {"id": 20}},
-        {"element": "knob", "parameter": {"id": 5}},
-        {"element": "knob", "parameter": {"id": 11}},
-        {"element": "knob", "parameter": {"id": 12}},
-        {"element": "knob", "parameter": {"id": 14}},
-        {"element": "knob", "parameter": {"id": 3}},
-        {"element": "stepper", "parameter": {"id": 2}}
+        {
+          "element": "widget",
+          "label": "Piano Overview",
+          "source": "widgets/piano-overview.slint",
+          "component": "PianoOverview",
+          "api": 1,
+          "parameters": [
+            {"id": 5}, {"id": 4}, {"id": 6}, {"id": 7},
+            {"id": 25}, {"id": 11}, {"id": 15}, {"id": 9}, {"id": 8},
+            {"id": 12}, {"id": 13}, {"id": 20}, {"id": 21}, {"id": 24},
+            {"id": 14}, {"id": 26}, {"id": 1}, {"id": 2}, {"id": 3}
+          ],
+          "fallback": [
+            {"element": "knob", "label": "Hammer Hardness", "parameter": {"id": 5}, "place": {"x": 0, "y": 0, "w": 3, "h": 2}},
+            {"element": "knob", "label": "Lid", "parameter": {"id": 25}, "place": {"x": 3, "y": 0, "w": 3, "h": 2}},
+            {"element": "knob", "label": "String Resonance", "parameter": {"id": 11}, "place": {"x": 6, "y": 0, "w": 3, "h": 2}},
+            {"element": "knob", "label": "Soundboard", "parameter": {"id": 12}, "place": {"x": 9, "y": 0, "w": 3, "h": 2}},
+            {"element": "knob", "label": "Tone", "parameter": {"id": 20}, "place": {"x": 0, "y": 2, "w": 3, "h": 2}},
+            {"element": "knob", "label": "Stereo Width", "parameter": {"id": 14}, "place": {"x": 3, "y": 2, "w": 3, "h": 2}},
+            {"element": "stepper", "label": "Mic Position", "parameter": {"id": 26}, "place": {"x": 6, "y": 2, "w": 3, "h": 2}},
+            {"element": "knob", "label": "Level", "parameter": {"id": 1}, "place": {"x": 9, "y": 2, "w": 3, "h": 2}}
+          ],
+          "place": {"x": 0, "y": 0, "w": 12, "h": 6}
+        },
+        {"element": "item-picker", "id": "model", "type": "org.oscairn.piano.model", "label": "Model", "none": "Oscairn", "maxVersion": 2, "place": {"x": 0, "y": 6, "w": 3, "h": 1}},
+        {"element": "knob", "label": "Lid", "parameter": {"id": 25}, "place": {"x": 3, "y": 6, "w": 3, "h": 1}},
+        {"element": "knob", "label": "Hardness", "parameter": {"id": 5}, "place": {"x": 6, "y": 6, "w": 3, "h": 1}},
+        {"element": "knob", "label": "Tone", "parameter": {"id": 20}, "place": {"x": 9, "y": 6, "w": 3, "h": 1}},
+        {"element": "knob", "label": "Resonance", "parameter": {"id": 11}, "place": {"x": 0, "y": 7, "w": 3, "h": 1}},
+        {"element": "knob", "label": "Soundboard", "parameter": {"id": 12}, "place": {"x": 3, "y": 7, "w": 3, "h": 1}},
+        {"element": "stepper", "label": "Mic Position", "parameter": {"id": 26}, "place": {"x": 6, "y": 7, "w": 3, "h": 1}},
+        {"element": "knob", "label": "Level", "parameter": {"id": 1}, "place": {"x": 9, "y": 7, "w": 3, "h": 1}}
       ]
     },
     {
       "id": "hammer",
       "title": "Hammer",
       "elements": [
-        {"element": "knob", "parameter": {"id": 4}},
-        {"element": "knob", "parameter": {"id": 5}, "label": "Hardness"},
-        {"element": "knob", "parameter": {"id": 6}},
-        {"element": "knob", "parameter": {"id": 7}, "label": "Knock"}
+        {"element": "knob", "parameter": {"id": 4}, "place": {"x": 0, "y": 0, "w": 3, "h": 2}},
+        {"element": "knob", "parameter": {"id": 5}, "label": "Hardness", "place": {"x": 3, "y": 0, "w": 3, "h": 2}},
+        {"element": "knob", "parameter": {"id": 6}, "place": {"x": 6, "y": 0, "w": 3, "h": 2}},
+        {"element": "knob", "parameter": {"id": 7}, "label": "Knock", "place": {"x": 9, "y": 0, "w": 3, "h": 2}}
       ]
     },
     {
       "id": "strings",
       "title": "Strings",
       "elements": [
-        {"element": "knob", "parameter": {"id": 8}},
-        {"element": "knob", "parameter": {"id": 9}, "label": "Decay"},
-        {"element": "knob", "parameter": {"id": 11}, "label": "Resonance"},
-        {"element": "knob", "parameter": {"id": 10}}
+        {"element": "knob", "parameter": {"id": 8}, "place": {"x": 0, "y": 0, "w": 4, "h": 2}},
+        {"element": "knob", "parameter": {"id": 9}, "label": "Decay", "place": {"x": 4, "y": 0, "w": 4, "h": 2}},
+        {"element": "knob", "parameter": {"id": 11}, "label": "Resonance", "place": {"x": 8, "y": 0, "w": 4, "h": 2}},
+        {"element": "knob", "parameter": {"id": 10}, "place": {"x": 0, "y": 2, "w": 4, "h": 2}},
+        {"element": "knob", "parameter": {"id": 3}, "place": {"x": 4, "y": 2, "w": 4, "h": 2}},
+        {"element": "stepper", "parameter": {"id": 2}, "place": {"x": 8, "y": 2, "w": 4, "h": 2}}
       ]
     },
     {
       "id": "soundboard",
       "title": "Soundboard",
       "elements": [
-        {"element": "knob", "parameter": {"id": 12}, "label": "Level"},
-        {"element": "knob", "parameter": {"id": 13}, "label": "Decay"},
-        {"element": "knob", "parameter": {"id": 14}},
-        {"element": "knob", "parameter": {"id": 25}},
-        {"element": "stepper", "parameter": {"id": 26}}
+        {"element": "knob", "parameter": {"id": 12}, "label": "Level", "place": {"x": 0, "y": 0, "w": 4, "h": 2}},
+        {"element": "knob", "parameter": {"id": 13}, "label": "Decay", "place": {"x": 4, "y": 0, "w": 4, "h": 2}},
+        {"element": "knob", "parameter": {"id": 14}, "place": {"x": 8, "y": 0, "w": 4, "h": 2}},
+        {"element": "knob", "parameter": {"id": 25}, "place": {"x": 0, "y": 2, "w": 6, "h": 2}},
+        {"element": "stepper", "parameter": {"id": 26}, "place": {"x": 6, "y": 2, "w": 6, "h": 2}}
       ]
     },
     {
       "id": "pedals",
       "title": "Pedals",
       "elements": [
-        {"element": "knob", "parameter": {"id": 15}},
-        {"element": "knob", "parameter": {"id": 16}},
-        {"element": "knob", "parameter": {"id": 17}},
-        {"element": "knob", "parameter": {"id": 18}},
-        {"element": "knob", "parameter": {"id": 19}}
+        {"element": "knob", "parameter": {"id": 15}, "place": {"x": 0, "y": 0, "w": 4, "h": 2}},
+        {"element": "knob", "parameter": {"id": 16}, "place": {"x": 4, "y": 0, "w": 4, "h": 2}},
+        {"element": "knob", "parameter": {"id": 17}, "place": {"x": 8, "y": 0, "w": 4, "h": 2}},
+        {"element": "knob", "parameter": {"id": 18}, "place": {"x": 0, "y": 2, "w": 6, "h": 2}},
+        {"element": "knob", "parameter": {"id": 19}, "place": {"x": 6, "y": 2, "w": 6, "h": 2}}
       ]
     },
     {
       "id": "tone",
       "title": "Tone",
       "elements": [
-        {"element": "knob", "parameter": {"id": 20}},
-        {"element": "knob", "parameter": {"id": 21}},
-        {"element": "knob", "parameter": {"id": 22}},
-        {"element": "knob", "parameter": {"id": 23}},
-        {"element": "knob", "parameter": {"id": 24}}
+        {"element": "knob", "parameter": {"id": 20}, "place": {"x": 0, "y": 0, "w": 4, "h": 2}},
+        {"element": "knob", "parameter": {"id": 21}, "place": {"x": 4, "y": 0, "w": 4, "h": 2}},
+        {"element": "knob", "parameter": {"id": 22}, "place": {"x": 8, "y": 0, "w": 4, "h": 2}},
+        {"element": "knob", "parameter": {"id": 23}, "place": {"x": 0, "y": 2, "w": 4, "h": 2}},
+        {"element": "knob", "parameter": {"id": 24}, "place": {"x": 4, "y": 2, "w": 4, "h": 2}},
+        {"element": "knob", "parameter": {"id": 1}, "place": {"x": 8, "y": 2, "w": 4, "h": 2}}
       ]
     }
   ]
