@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Interactive Acoustic Piano Overview (widget API 1):
+//   Hammer & Voicing -> Grand Lid & Strings -> Soundboard & Tone -> Mic & Stereo Stage.
+//
+// Bound parameters (19):
+//  0: Hammer Hardness (5)    1: Velocity Curve (4)   2: Strike Point (6)    3: Hammer Knock (7)
+//  4: Lid (25)               5: String Resonance(11) 6: Pedal Resonance(15) 7: String Decay (9)
+//  8: Unison Detune (8)      9: Soundboard (12)     10: Board Decay (13)   11: Tone (20)
+// 12: Low (21)              13: High (24)           14: Stereo Width (14)  15: Mic Position (26)
+// 16: Level (1)             17: Polyphony (2)       18: Fine Tune (3)
+import { OscairnWidget, Theme, Stop } from "@oscairn/widget-1.slint";
+import { Drag, Bar, Arrow, Kv, VoicingCurve, LidVisual, ResonanceCurve, ToneCurve, StageVisual } from "piano-parts.slint";
+
+export component PianoOverview inherits OscairnWidget {
+    in property <[float]> values;
+    in property <[string]> texts;
+    in property <[int]> steps;
+    in property <int> focused: -1;
+    out property <[Stop]> stops: [
+        { x: 0.01, y: 0.06, w: 0.23, h: 0.88, label: "Hammer Hardness", kind: "value", index: 0 },
+        { x: 0.26, y: 0.06, w: 0.25, h: 0.50, label: "Lid", kind: "value", index: 4 },
+        { x: 0.26, y: 0.58, w: 0.25, h: 0.36, label: "String Resonance", kind: "value", index: 5 },
+        { x: 0.53, y: 0.06, w: 0.23, h: 0.44, label: "Soundboard", kind: "value", index: 9 },
+        { x: 0.53, y: 0.52, w: 0.23, h: 0.42, label: "Tone", kind: "value", index: 11 },
+        { x: 0.78, y: 0.06, w: 0.21, h: 0.88, label: "Stereo Width", kind: "value", index: 14 }
+    ];
+    callback select(int);
+    callback begin(int);
+    callback set(int, float);
+    callback end(int);
+
+    property <bool> compact: root.width < 660px || root.height < 230px;
+    property <bool> tight: root.width < 520px;
+    property <length> pad: compact ? 4px : 8px;
+    property <length> ag: compact ? 8px : 14px;
+    property <length> top: compact ? 4px : 26px;
+    property <length> bh: max(96px, root.height - top - pad);
+    property <length> inner: max(200px, root.width - 2 * pad - 3 * ag);
+    // 4-stage column geometry
+    property <length> c1w: inner * 0.245;
+    property <length> c2w: inner * 0.275;
+    property <length> c3w: inner * 0.255;
+    property <length> c4w: max(68px, inner - c1w - c2w - c3w);
+    property <length> c1x: pad;
+    property <length> c2x: c1x + c1w + ag;
+    property <length> c3x: c2x + c2w + ag;
+    property <length> c4x: c3x + c3w + ag;
+
+    property <length> f0: compact ? max(9px, Theme.small * 0.74) : Theme.small * 0.84;
+    property <length> f1: compact ? max(10px, Theme.small * 0.84) : Theme.small * 0.96;
+
+    property <color> c-ham: Theme.accent;
+    property <color> c-lid: #E6C24C;
+    property <color> c-brd: Theme.positive;
+    property <color> c-mic: #59B5FF;
+
+    // Desktop header pills
+    Rectangle {
+        visible: !root.compact; x: root.pad; y: 3px; width: 132px; height: 18px; border-radius: 4px; background: root.c-ham;
+        Text { width: 100%; height: 100%; text: "org.oscairn.piano"; color: Theme.on-accent; font-size: root.f0; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    Rectangle {
+        visible: !root.compact; x: root.pad + 138px; y: 3px; width: 146px; height: 18px; border-radius: 4px;
+        background: root.c-brd.with-alpha(0.22); border-width: 1px; border-color: root.c-brd;
+        Text { width: 100%; height: 100%; text: "Poly " + root.texts[17] + " · " + root.texts[18]; color: root.c-brd; font-size: root.f0; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    Text {
+        visible: !root.compact; x: root.width - 170px; y: 3px; width: 162px; height: 18px;
+        text: "Drag any block to adjust"; color: Theme.muted; font-size: root.f0; horizontal-alignment: right; vertical-alignment: center;
+    }
+
+    // Stage 1: Hammer & Voicing
+    Rectangle {
+        property <length> cp: root.compact ? 5px : 8px;
+        property <length> hh: root.compact ? 17px : 20px;
+        property <length> fh: root.compact ? 42px : 68px;
+        x: root.c1x; y: root.top; width: root.c1w; height: root.bh;
+        background: Theme.surface; border-radius: 4px; clip: true;
+        border-width: root.focused == 0 ? Theme.stroke : Theme.hair;
+        border-color: root.focused == 0 ? Theme.focus : Theme.border;
+        Rectangle { x: 0; y: 0; width: 100%; height: 2px; background: root.c-ham; }
+        Text { x: cp; y: 3px; width: parent.width * 0.64; height: hh; text: root.compact ? "HAMMER" : "HAMMER & VOICING"; color: Theme.ink; font-size: root.f0; font-weight: 700; vertical-alignment: center; }
+        Text { x: parent.width * 0.54; y: 3px; width: parent.width * 0.46 - cp; height: hh; text: root.texts[0]; color: root.c-ham; font-size: root.f0; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
+        VoicingCurve {
+            x: cp; y: hh + 4px; width: parent.width - 2 * cp; height: max(36px, parent.height - hh - fh - 10px);
+            hardness: root.values[0]; velcurve: root.values[1]; strike: root.values[2];
+            ink: root.c-ham; bg: Theme.background; brd: Theme.border; dot-ink: Theme.ink;
+        }
+        Kv { x: cp; y: parent.height - fh + 1px; width: parent.width - 2 * cp; height: 14px; k: "Hardness"; v: root.texts[0]; kc: Theme.muted; vc: Theme.ink; fs: root.f0; }
+        Bar { x: cp; y: parent.height - fh + 17px; width: parent.width - 2 * cp; height: root.compact ? 4px : 5px; val: root.values[0]; fill: root.c-ham; track: Theme.raised; }
+        Kv { x: cp; y: parent.height - (root.compact ? 18px : 40px); width: parent.width - 2 * cp; height: 14px; k: root.compact ? "Vel" : "Velocity Curve"; v: root.texts[1]; kc: Theme.muted; vc: Theme.ink; fs: root.f0; vw: 600; }
+        Kv { visible: !root.compact; x: cp; y: parent.height - 22px; width: parent.width - 2 * cp; height: 14px; k: "Strike · Knock"; v: root.texts[2] + " · " + root.texts[3]; kc: Theme.muted; vc: Theme.muted; fs: root.f0; vw: 500; }
+        Drag { val: root.values[0]; hit => { root.select(0); root.begin(0); } moved-to(v) => { root.set(0, v); } done => { root.end(0); } }
+    }
+
+    Arrow { lx: root.c1x + root.c1w + 1px; ly: root.top + root.bh * 0.5; lw: root.ag - 2px; ink: Theme.muted; }
+    Arrow { lx: root.c2x + root.c2w + 1px; ly: root.top + root.bh * 0.5; lw: root.ag - 2px; ink: Theme.muted; }
+    Arrow { lx: root.c3x + root.c3w + 1px; ly: root.top + root.bh * 0.5; lw: root.ag - 2px; ink: Theme.muted; }
+
+    // Stage 2: Grand Lid & Strings (Lid visual + String/Damper Resonance)
+    Rectangle {
+        property <length> cp: root.compact ? 5px : 8px;
+        property <length> hh: root.compact ? 17px : 20px;
+        property <length> res-h: root.compact ? 64px : 92px;
+        x: root.c2x; y: root.top; width: root.c2w; height: root.bh;
+        background: Theme.surface; border-radius: 4px; clip: true;
+        border-width: (root.focused == 1 || root.focused == 2) ? Theme.stroke : Theme.hair;
+        border-color: (root.focused == 1 || root.focused == 2) ? Theme.focus : Theme.border;
+        Rectangle { x: 0; y: 0; width: 100%; height: 2px; background: root.c-lid; }
+
+        // Top section: Interactive Lid Position visual
+        Rectangle {
+            x: 0; y: 2px; width: parent.width; height: max(54px, parent.height - res-h - 2px); clip: true;
+            Text { x: cp; y: 1px; width: parent.width * 0.56; height: hh; text: root.tight ? "LID" : "GRAND LID"; color: Theme.ink; font-size: root.f0; font-weight: 700; vertical-alignment: center; }
+            Text {
+                x: parent.width * 0.44; y: 1px; width: parent.width * 0.56 - cp; height: hh;
+                text: (root.values[4] > 0.75 ? "Full · " : (root.values[4] > 0.30 ? "Half · " : (root.values[4] > 0.05 ? "Short · " : "Closed · "))) + root.texts[4];
+                color: root.c-lid; font-size: root.f0; font-weight: 700; horizontal-alignment: right; vertical-alignment: center;
+            }
+            LidVisual {
+                x: cp; y: hh + 2px; width: parent.width - 2 * cp; height: max(32px, parent.height - hh - 6px);
+                lid: root.values[4]; ink: root.c-lid; bg: Theme.background; brd: Theme.border; body: Theme.raised;
+            }
+            Drag { val: root.values[4]; hit => { root.select(1); root.begin(4); } moved-to(v) => { root.set(4, v); } done => { root.end(4); } }
+        }
+
+        // Bottom section: String & Damper Resonance
+        Rectangle {
+            x: cp; y: parent.height - res-h; width: parent.width - 2 * cp; height: res-h - cp;
+            background: Theme.raised; border-radius: 3px; clip: true;
+            border-width: root.focused == 2 ? Theme.stroke : Theme.hair;
+            border-color: root.focused == 2 ? Theme.focus : Theme.border;
+            Kv { x: 6px; y: 4px; width: parent.width - 12px; height: 14px; k: root.compact ? "Str Res" : "String Resonance"; v: root.texts[5]; kc: Theme.ink; vc: root.c-lid; fs: root.f0; }
+            Bar { x: 6px; y: 20px; width: parent.width - 12px; height: root.compact ? 4px : 5px; val: root.values[5]; fill: root.c-lid; track: Theme.background; }
+            Kv { x: 6px; y: root.compact ? 29px : 32px; width: parent.width - 12px; height: 14px; k: root.compact ? "Damper" : "Pedal / Damper"; v: root.texts[6]; kc: Theme.muted; vc: Theme.ink; fs: root.f0; vw: 600; }
+            Bar { x: 6px; y: root.compact ? 45px : 48px; width: parent.width - 12px; height: root.compact ? 4px : 5px; val: root.values[6]; fill: root.c-ham; track: Theme.background; }
+            Kv { visible: !root.compact; x: 6px; y: parent.height - 20px; width: parent.width - 12px; height: 14px; k: "Decay · Detune"; v: root.texts[7] + " · " + root.texts[8]; kc: Theme.muted; vc: Theme.muted; fs: root.f0; vw: 500; }
+            Drag { val: root.values[5]; hit => { root.select(2); root.begin(5); } moved-to(v) => { root.set(5, v); } done => { root.end(5); } }
+        }
+    }
+
+    // Stage 3: Soundboard & Tone (split top Soundboard/Duplex + bottom Tone/EQ curve)
+    Rectangle {
+        property <length> cp: root.compact ? 5px : 8px;
+        property <length> hh: root.compact ? 16px : 19px;
+        property <length> half: (root.bh - 6px) / 2;
+        x: root.c3x; y: root.top; width: root.c3w; height: root.bh;
+        background: Theme.surface; border-radius: 4px; clip: true;
+        border-width: (root.focused == 3 || root.focused == 4) ? Theme.stroke : Theme.hair;
+        border-color: (root.focused == 3 || root.focused == 4) ? Theme.focus : Theme.border;
+        Rectangle { x: 0; y: 0; width: 100%; height: 2px; background: root.c-brd; }
+
+        // Top half: Soundboard & Duplex
+        Rectangle {
+            x: 0; y: 2px; width: parent.width; height: half; clip: true;
+            Text { x: cp; y: 1px; width: parent.width * 0.62; height: hh; text: root.tight ? "BOARD" : "SOUNDBOARD"; color: Theme.ink; font-size: root.f0; font-weight: 700; vertical-alignment: center; }
+            Text { x: parent.width * 0.52; y: 1px; width: parent.width * 0.48 - cp; height: hh; text: root.texts[9]; color: root.c-brd; font-size: root.f0; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
+            ResonanceCurve {
+                x: cp; y: hh + 2px; width: parent.width - 2 * cp; height: max(26px, parent.height - hh - (root.compact ? 6px : 20px));
+                board: root.values[9]; decay: root.values[10]; duplex: root.values[5];
+                ink: root.c-brd; duplex-ink: root.c-lid; bg: Theme.background; brd: Theme.border;
+            }
+            Kv { visible: !root.compact; x: cp; y: parent.height - 16px; width: parent.width - 2 * cp; height: 14px; k: "Duplex · Decay"; v: root.texts[10]; kc: Theme.muted; vc: Theme.muted; fs: root.f0; vw: 500; }
+            Drag { val: root.values[9]; hit => { root.select(3); root.begin(9); } moved-to(v) => { root.set(9, v); } done => { root.end(9); } }
+        }
+
+        // Divider
+        Rectangle { x: cp; y: half + 2px; width: parent.width - 2 * cp; height: 1px; background: Theme.border; }
+
+        // Bottom half: Tone & EQ Tilt
+        Rectangle {
+            x: 0; y: half + 4px; width: parent.width; height: parent.height - half - 4px; clip: true;
+            Text { x: cp; y: 1px; width: parent.width * 0.56; height: hh; text: root.tight ? "TONE" : "TONE & EQ"; color: Theme.ink; font-size: root.f0; font-weight: 700; vertical-alignment: center; }
+            Text { x: parent.width * 0.50; y: 1px; width: parent.width * 0.50 - cp; height: hh; text: root.texts[11]; color: root.c-brd; font-size: root.f0; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
+            ToneCurve {
+                x: cp; y: hh + 2px; width: parent.width - 2 * cp; height: max(26px, parent.height - hh - (root.compact ? 8px : 22px));
+                tone: root.values[11]; low: root.values[12]; high: root.values[13]; lid: root.values[4];
+                ink: root.c-brd; bg: Theme.background; brd: Theme.border;
+            }
+            Kv { visible: !root.compact; x: cp; y: parent.height - 18px; width: parent.width - 2 * cp; height: 14px; k: "Low · High"; v: root.texts[12] + " / " + root.texts[13]; kc: Theme.muted; vc: Theme.muted; fs: root.f0; vw: 500; }
+            Drag { val: root.values[11]; hit => { root.select(4); root.begin(11); } moved-to(v) => { root.set(11, v); } done => { root.end(11); } }
+        }
+    }
+
+    // Stage 4: Mic & Stereo Stage
+    Rectangle {
+        property <length> cp: root.compact ? 5px : 8px;
+        property <length> hh: root.compact ? 17px : 20px;
+        property <length> fh: root.compact ? 48px : 66px;
+        x: root.c4x; y: root.top; width: root.c4w; height: root.bh;
+        background: Theme.surface; border-radius: 4px; clip: true;
+        border-width: root.focused == 5 ? Theme.stroke : Theme.hair;
+        border-color: root.focused == 5 ? Theme.focus : Theme.border;
+        Rectangle { x: 0; y: 0; width: 100%; height: 2px; background: root.c-mic; }
+        Text { x: cp; y: 3px; width: parent.width * 0.58; height: hh; text: root.tight ? "STAGE" : "MIC & STAGE"; color: Theme.ink; font-size: root.f0; font-weight: 700; vertical-alignment: center; }
+        Text { x: parent.width * 0.48; y: 3px; width: parent.width * 0.52 - cp; height: hh; text: root.texts[15]; color: root.c-mic; font-size: root.f0; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; }
+        StageVisual {
+            x: cp; y: hh + 4px; width: parent.width - 2 * cp; height: max(36px, parent.height - hh - fh - 10px);
+            spread: root.values[14]; mic: root.values[15];
+            ink: root.c-mic; bg: Theme.background; brd: Theme.border; body: Theme.raised; dot-ink: Theme.ink;
+        }
+        Kv { x: cp; y: parent.height - fh + 1px; width: parent.width - 2 * cp; height: 14px; k: "Width"; v: root.texts[14]; kc: Theme.muted; vc: Theme.ink; fs: root.f0; }
+        Bar { x: cp; y: parent.height - fh + 17px; width: parent.width - 2 * cp; height: root.compact ? 4px : 5px; val: root.values[14]; fill: root.c-mic; track: Theme.raised; }
+        Kv { x: cp; y: parent.height - (root.compact ? 24px : 34px); width: parent.width - 2 * cp; height: 14px; k: "Level"; v: root.texts[16]; kc: Theme.muted; vc: Theme.ink; fs: root.f0; vw: 600; }
+        Bar { x: cp; y: parent.height - (root.compact ? 9px : 14px); width: parent.width - 2 * cp; height: root.compact ? 4px : 5px; val: root.values[16]; fill: root.c-brd; track: Theme.raised; }
+        Drag { val: root.values[14]; hit => { root.select(5); root.begin(14); } moved-to(v) => { root.set(14, v); } done => { root.end(14); } }
+    }
+}
