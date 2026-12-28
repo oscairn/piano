@@ -6,13 +6,17 @@
 use oscairn_piano_core::{
     BoardMode, Curve, KeyBottom, Model, Muffler, Pickup, SampleBank, SampleRegion, SourceKind, Voicing, BOARD_MODES, CURVE_POINTS, FIRST_KEY, KEYS, PARTIALS,
 };
-use oscairn_sample_io::pack::{Decoder, Found, Pack};
+use oscairn_sample_io::loader::{HEAD_FRAMES, MAX_LOOP_BODY};
+use oscairn_sample_io::pack::{Decoder, Found, Pack, Record};
+use oscairn_sample_io::streamer::Frames;
+use oscairn_sample_playback::view::{Loop, GUARD_POST, GUARD_PRE, OVERREAD};
 use oscairn_sample_playback::SampleView;
 use samplepack::waveform::{Waveform, MAX_BYTES as MAX_WAVEFORM_BYTES};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The item type and the documents' format.
 pub const FORMAT: &str = "org.oscairn.piano.model";
@@ -25,8 +29,31 @@ const HIGHEST: u64 = LOWEST + KEYS as u64 - 1;
 const MAX_ONSET: f32 = 1.0;
 /// The largest document read.
 const MAX_BYTES: u64 = 1 << 20;
-/// Maximum total decoded PCM sample bytes held in memory per model (128 MiB).
-const MAX_SAMPLE_BYTES: u64 = 128 << 20;
+/// Total decoded PCM threshold (64 MiB) above which long samples stream sustain tails from disk.
+/// Hybrid and small banks at or below this threshold stay 100% RAM-resident with zero disk-thread wakeups.
+pub const STREAM_THRESHOLD_BYTES: u64 = 64 << 20;
+/// Attack head preload duration (~250 ms) for streamed samples.
+pub const PRELOAD_SECONDS: f64 = 0.25;
+/// Maximum total in-RAM preload buffer bytes per model (128 MiB).
+/// For streamed pianos (~250 ms heads), 128 MiB of preload RAM supports multi-GB full-sample pianos.
+pub const MAX_PRELOAD_BYTES: u64 = 128 << 20;
+
+/// Controls when samples stay RAM-resident vs stream sustain tails via `oscairn-sample-io`.
+#[derive(Clone, Copy, Debug)]
+pub struct LoadPolicy {
+    /// Total decoded PCM bytes above which eligible samples stream past their attack head.
+    pub stream_threshold_bytes: u64,
+    /// Attack head duration in seconds for streamed samples.
+    pub preload_seconds: f64,
+    /// Maximum total in-RAM PCM buffer bytes per model.
+    pub max_preload_bytes: u64,
+}
+
+impl Default for LoadPolicy {
+    fn default() -> Self {
+        Self { stream_threshold_bytes: STREAM_THRESHOLD_BYTES, preload_seconds: PRELOAD_SECONDS, max_preload_bytes: MAX_PRELOAD_BYTES }
+    }
+}
 
 /// A waveform reference in a `"hybrid"` or `"sampled"` model's `notes` section.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,7 +234,9 @@ pub fn load(path: &Path, resolver: &dyn SampleResolver) -> Result<(ParsedModel, 
         return Ok((parsed, None, Vec::new()));
     };
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let (bank, deps) = load_samples(notes, dir, resolver)?;
+    let policy =
+        if parsed.source == SourceKind::Onset { LoadPolicy { stream_threshold_bytes: u64::MAX, ..LoadPolicy::default() } } else { LoadPolicy::default() };
+    let (bank, deps) = load_samples_with_policy(notes, dir, resolver, policy)?;
     if parsed.source == SourceKind::Onset {
         let long = bank.samples.iter().any(|s| s.frames() as f32 > MAX_ONSET * s.rate());
         if long || bank.regions.iter().any(|r| r.looped) {
@@ -510,13 +539,28 @@ fn db_to_gain(centi_db: i32) -> f32 {
     10.0f32.powf((centi_db as f32 * 0.01) / 20.0)
 }
 
-/// Loads all waveforms and `.osp` samples named by `spec`.
+/// Loads all waveforms and `.osp` samples named by `spec` using the default streaming policy.
 pub fn load_samples(spec: &NotesSpec, dir: &Path, resolver: &dyn SampleResolver) -> Result<(SampleBank, Vec<AssetDep>), String> {
-    let mut sample_map: BTreeMap<[u8; 32], u16> = BTreeMap::new();
+    load_samples_with_policy(spec, dir, resolver, LoadPolicy::default())
+}
+
+/// Loads all waveforms and `.osp` samples named by `spec` under `policy`.
+pub fn load_samples_with_policy(
+    spec: &NotesSpec,
+    dir: &Path,
+    resolver: &dyn SampleResolver,
+    policy: LoadPolicy,
+) -> Result<(SampleBank, Vec<AssetDep>), String> {
+    let mut sample_map: BTreeMap<[u8; 32], usize> = BTreeMap::new();
     let mut sample_ids: Vec<[u8; 32]> = Vec::new();
     let mut deps: Vec<AssetDep> = Vec::new();
 
-    let mut parse_layer = |wf_ref: &WaveformRef| -> Result<Vec<SampleRegion>, String> {
+    struct RawRegion {
+        region: SampleRegion,
+        sample_idx: usize,
+    }
+
+    let mut parse_layer = |wf_ref: &WaveformRef| -> Result<Vec<RawRegion>, String> {
         let (bytes, expected) = read_waveform_bytes(wf_ref, dir, resolver)?;
         let wf = Waveform::parse(&bytes).map_err(|e| format!("invalid waveform (samplepack status {})", e.code()))?;
         let wf_id = wf.id();
@@ -540,43 +584,45 @@ pub fn load_samples(spec: &NotesSpec, dir: &Path, resolver: &dyn SampleResolver)
             let idx = match sample_map.get(&sid) {
                 Some(&idx) => idx,
                 None => {
-                    let idx = u16::try_from(sample_ids.len()).map_err(|_| "too many samples in model".to_owned())?;
+                    let idx = sample_ids.len();
                     sample_map.insert(sid, idx);
                     sample_ids.push(sid);
                     idx
                 }
             };
-            regions.push(SampleRegion {
-                key_lo: bank.key_lo,
-                key_hi: bank.key_hi,
-                vel_lo: bank.vel_lo,
-                vel_hi: bank.vel_hi,
-                root: bank.root,
-                transpose: bank.transpose,
-                tune_cents: bank.tune as f32 * 0.01,
-                gain: db_to_gain(bank.level),
-                pan: (bank.pan as f32 * 1.0e-4).clamp(-1.0, 1.0),
-                start: bank.start,
-                end: bank.end,
-                loop_start: bank.loop_start,
-                loop_end: bank.loop_end,
-                looped: bank.loop_mode != 0,
-                sample: idx,
+            regions.push(RawRegion {
+                region: SampleRegion {
+                    key_lo: bank.key_lo,
+                    key_hi: bank.key_hi,
+                    vel_lo: bank.vel_lo,
+                    vel_hi: bank.vel_hi,
+                    root: bank.root,
+                    transpose: bank.transpose,
+                    tune_cents: bank.tune as f32 * 0.01,
+                    gain: db_to_gain(bank.level),
+                    pan: (bank.pan as f32 * 1.0e-4).clamp(-1.0, 1.0),
+                    start: bank.start,
+                    end: bank.end,
+                    loop_start: bank.loop_start,
+                    loop_end: bank.loop_end,
+                    looped: bank.loop_mode != 0,
+                    sample: 0,
+                },
+                sample_idx: idx,
             });
         }
         Ok(regions)
     };
 
-    let regions = parse_layer(&spec.waveform)?;
-    let soft_regions = match &spec.soft {
+    let raw_regions = parse_layer(&spec.waveform)?;
+    let raw_soft = match &spec.soft {
         Some(soft) => parse_layer(soft)?,
         None => Vec::new(),
     };
 
     let mut local_packs: Option<HashMap<[u8; 32], Found>> = None;
-    let mut decoder = Decoder::new();
-    let mut total_bytes: u64 = 0;
-    let mut samples = Vec::with_capacity(sample_ids.len());
+    let mut records: Vec<(Record, String)> = Vec::with_capacity(sample_ids.len());
+    let mut total_decoded_bytes: u64 = 0;
 
     for sid in &sample_ids {
         let hex = hex_string(sid);
@@ -589,16 +635,111 @@ pub fn load_samples(spec: &NotesSpec, dir: &Path, resolver: &dyn SampleResolver)
         };
         let record = found.check().map_err(|e| format!("sample {hex}: {e}"))?;
         let info = record.info();
-        total_bytes += u64::from(info.frames) * u64::from(info.channels) * 2;
-        if total_bytes > MAX_SAMPLE_BYTES {
-            return Err(format!("the model's samples need more than {} MiB", MAX_SAMPLE_BYTES >> 20));
-        }
-        let mut pcm = vec![0i16; info.frames as usize * info.channels as usize];
-        record.read(0, &mut pcm, &mut decoder).map_err(|e| format!("sample {hex}: {e}"))?;
-        let view = SampleView::whole(&pcm, info.channels as u8, info.rate as f32).map_err(|e| format!("sample {hex}: {e}"))?;
-        samples.push(view);
-        deps.push(AssetDep { path: format!("sample:{hex}"), sha256: hex });
+        total_decoded_bytes = total_decoded_bytes.saturating_add(u64::from(info.frames) * u64::from(info.channels) * 2);
+        deps.push(AssetDep { path: format!("sample:{hex}"), sha256: hex.clone() });
+        records.push((record, hex));
     }
+
+    let allow_streaming = total_decoded_bytes > policy.stream_threshold_bytes;
+    let mut decoder = Decoder::new();
+    let mut preload_bytes: u64 = 0;
+    type SpanKey = (usize, u32, u32, u32, u32);
+    let mut buf_cache: HashMap<SpanKey, Arc<Vec<i16>>> = HashMap::new();
+    let mut samples: Vec<SampleView> = Vec::with_capacity(raw_regions.len() + raw_soft.len());
+
+    let mut read_span = |sample_idx: usize, from: u32, count: u32, pre: u32, post: u32| -> Result<Arc<Vec<i16>>, String> {
+        let key = (sample_idx, from, count, pre, post);
+        if let Some(existing) = buf_cache.get(&key) {
+            return Ok(existing.clone());
+        }
+        let (record, hex) = &records[sample_idx];
+        let c = record.info().channels as usize;
+        let buf_frames = u64::from(pre) + u64::from(count) + u64::from(post);
+        let bytes = buf_frames.saturating_mul(c as u64).saturating_mul(2);
+        if preload_bytes.saturating_add(bytes) > policy.max_preload_bytes {
+            return Err(format!("the model's preloaded samples need more than {} MiB", policy.max_preload_bytes >> 20));
+        }
+        let mut buf = vec![0i16; buf_frames as usize * c];
+        let dst = &mut buf[pre as usize * c..][..count as usize * c];
+        record.read(from, dst, &mut decoder).map_err(|e| format!("sample {hex}: {e}"))?;
+        preload_bytes = preload_bytes.saturating_add(bytes);
+        let arc = Arc::new(buf);
+        buf_cache.insert(key, arc.clone());
+        Ok(arc)
+    };
+
+    let mut build_layer = |raw_list: Vec<RawRegion>| -> Result<Vec<SampleRegion>, String> {
+        let mut out = Vec::with_capacity(raw_list.len());
+        for raw in raw_list {
+            let (record, hex) = &records[raw.sample_idx];
+            let info = record.info();
+            let start = raw.region.start;
+            let end = if raw.region.end == 0 { info.frames } else { raw.region.end };
+            if start >= end || end > info.frames {
+                return Err(format!("sample {hex}: region start/end lies outside its sample"));
+            }
+            let frames = end - start;
+            let preload_frames = ((f64::from(info.rate) * policy.preload_seconds).round() as u32).max(HEAD_FRAMES);
+            let head = if start == 0 { preload_frames.max(info.window_frames) } else { preload_frames };
+            let streams = allow_streaming && matches!(info.block_size, 256 | 512 | 1024) && frames > head;
+            let looped =
+                raw.region.looped.then_some(Loop { start: raw.region.loop_start, end: raw.region.loop_end }).filter(|l| l.start < l.end && l.end <= frames);
+
+            let view = if !streams || (raw.region.looped && looped.is_none()) {
+                let data = read_span(raw.sample_idx, start, frames, GUARD_PRE, GUARD_POST)?;
+                let mut v = SampleView::new(data, frames, frames, info.channels as u8, info.rate as f32).map_err(|e| format!("sample {hex}: {e}"))?;
+                if let Some(l) = looped {
+                    v = v.with_loop(l, None).map_err(|e| format!("sample {hex}: {e}"))?;
+                }
+                v
+            } else {
+                let data = read_span(raw.sample_idx, start, head, GUARD_PRE, OVERREAD)?;
+                let mut v = SampleView::new(data, frames, head, info.channels as u8, info.rate as f32).map_err(|e| format!("sample {hex}: {e}"))?;
+                let make_stream = |stop, looped, tail| Arc::new(Frames { record: record.clone(), start, head, stop, looped, tail });
+                match looped {
+                    Some(l) if l.end <= head => {
+                        v = v.with_loop(l, None).map_err(|e| format!("sample {hex}: {e}"))?;
+                    }
+                    Some(l) if l.end - l.start <= MAX_LOOP_BODY => {
+                        let body = read_span(raw.sample_idx, start + l.start, l.end - l.start, 0, OVERREAD)?;
+                        v = v.with_loop(l, Some(body)).map_err(|e| format!("sample {hex}: {e}"))?;
+                        if l.start > head {
+                            v = v.with_stream(make_stream(l.start, None, false));
+                        }
+                    }
+                    Some(l) => {
+                        v = v.with_loop(l, None).map_err(|e| format!("sample {hex}: {e}"))?;
+                        v = v.with_stream(make_stream(l.end, Some(l), false));
+                    }
+                    None => {
+                        v = v.with_stream(make_stream(frames, None, true));
+                    }
+                }
+                v
+            };
+
+            let view_idx = u16::try_from(samples.len()).map_err(|_| "too many sample regions in model".to_owned())?;
+            samples.push(view);
+            let mut region = raw.region;
+            region.sample = view_idx;
+            region.start = 0;
+            region.end = frames;
+            if let Some(l) = looped {
+                region.loop_start = l.start;
+                region.loop_end = l.end;
+                region.looped = true;
+            } else {
+                region.loop_start = 0;
+                region.loop_end = 0;
+                region.looped = false;
+            }
+            out.push(region);
+        }
+        Ok(out)
+    };
+
+    let regions = build_layer(raw_regions)?;
+    let soft_regions = build_layer(raw_soft)?;
 
     Ok((SampleBank { samples, regions, soft_regions }, deps))
 }
