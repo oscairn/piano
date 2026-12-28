@@ -47,13 +47,21 @@ impl Piano {
             64 => engine.set_sustain(position, p),
             66 => engine.set_sostenuto(value >= 64),
             67 => engine.set_soft(position),
-            120 => engine.choke_all(),
+            120 => {
+                engine.set_sustain(0.0, p);
+                engine.set_sostenuto(false);
+                engine.choke_all();
+            }
             121 => {
                 engine.set_sustain(0.0, p);
                 engine.set_sostenuto(false);
                 engine.set_soft(0.0);
             }
-            123..=127 => engine.release_all(p),
+            123..=127 => {
+                engine.set_sustain(0.0, p);
+                engine.set_sostenuto(false);
+                engine.release_all(p);
+            }
             _ => {}
         }
     }
@@ -117,7 +125,14 @@ impl Plugin for Piano {
                 let p = params::read(block.params());
                 Self::named(&self.notes, note).for_each(|slot| engine.release_voice(slot, &p));
             }
-            Event::Choke(note) => Self::named(&self.notes, note).for_each(|slot| engine.choke_voice(slot)),
+            Event::Choke(note) => {
+                if note.key < 0 {
+                    let p = params::read(block.params());
+                    engine.set_sustain(0.0, &p);
+                    engine.set_sostenuto(false);
+                }
+                Self::named(&self.notes, note).for_each(|slot| engine.choke_voice(slot));
+            }
             Event::Expression { note, kind: CLAP_NOTE_EXPRESSION_VOLUME, value } => {
                 Self::named(&self.notes, note).for_each(|slot| engine.set_voice_volume(slot, value as f32));
             }
