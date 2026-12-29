@@ -7,7 +7,7 @@ use oscairn_piano_core::{AnySource, Engine, Prepared, FIRST_KEY, KEYS, MAX_POLYP
 use oscairn_plugin::clap_sys::events::CLAP_NOTE_EXPRESSION_VOLUME;
 use oscairn_plugin::{Asset, AudioPort, Block, Descriptor, Event, Host, Memory, Note, NotePort, Param, Params, Plugin, Status, VoiceContext, VoiceNote};
 use oscairn_sample_io::Streamer;
-use oscairn_sample_playback::stream::POOL_BYTES;
+use oscairn_sample_playback::stream::pool_bytes_for;
 use serde_json::{json, Value};
 use std::ffi::CStr;
 use std::sync::Arc;
@@ -230,8 +230,9 @@ impl Plugin for Piano {
         }
     }
     fn memory(&self, _rate: f64, _max_frames: u32) -> Option<Memory> {
-        // The tables twice, for a model changing while it plays, plus the stream ring pool when streaming.
-        let pool = if self.streamer.is_some() || self.choice.uses_streaming() { POOL_BYTES } else { 0 };
+        // The tables twice, for a model changing while it plays, plus the exact stream ring pool when streaming.
+        let rings = self.choice.stream_rings();
+        let pool = if rings > 0 { pool_bytes_for(rings) } else { 0 };
         let bytes = size_of::<Self>() + Engine::<AnySource>::BYTES + 2 * Prepared::<AnySource>::BYTES + pool;
         Some(Memory { shared_bytes: 0, context_bytes: bytes as u64, asset_bytes: self.choice.sample_bytes() })
     }

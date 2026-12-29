@@ -14,14 +14,19 @@ use oscairn_plugin::clap_sys::host::clap_host;
 use oscairn_plugin::clap_sys::plugin::{clap_plugin, clap_plugin_descriptor};
 use oscairn_plugin::sys;
 use oscairn_plugin::{Class, Factory};
-use oscairn_sample_io::{Found, Streamer};
+use oscairn_sample_io::{default_ring_budget, Found, Streamer};
 use oscairn_sample_playback::Streams;
 use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr::{from_ref, null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Stream ring pool budget for this platform (128 embedded / 256 desktop, honoring `OSCAIRN_MAX_STREAM_RINGS`).
+pub(crate) fn ring_budget() -> usize {
+    default_ring_budget(128, 256)
+}
 
 /// The `item-picker`'s id in `Layouts/piano.json`; part of the saved state.
 pub const MODEL_PICKER: &str = "model";
@@ -66,6 +71,8 @@ pub struct Choice {
     old: AtomicPtr<Tables>,
     /// True once a streaming pool has been created for this active session.
     streaming: AtomicBool,
+    /// Allocated ring capacity of the active stream pool (0 while no pool is allocated).
+    stream_rings: AtomicUsize,
     /// Pending stream pool and streamer created on the main thread when switching to a streaming model while active.
     next_streams: AtomicPtr<Streams>,
     next_streamer: AtomicPtr<Streamer>,
@@ -91,6 +98,7 @@ impl Choice {
             next: AtomicPtr::new(null_mut()),
             old: AtomicPtr::new(null_mut()),
             streaming: AtomicBool::new(false),
+            stream_rings: AtomicUsize::new(0),
             next_streams: AtomicPtr::new(null_mut()),
             next_streamer: AtomicPtr::new(null_mut()),
         }
@@ -116,7 +124,9 @@ impl Choice {
         let rate = f64::from_bits(self.rate.load(Relaxed));
         let needs_stream = chosen.samples.as_ref().is_some_and(SampleBank::has_streams);
         if rate > 0.0 && needs_stream && !self.streaming.load(Acquire) {
-            if let Ok((streamer, streams)) = Streamer::new() {
+            let rings = ring_budget();
+            if let Ok((streamer, streams)) = Streamer::with_capacity(rings) {
+                self.stream_rings.store(streams.capacity(), Release);
                 // Publish `next_streamer` before `next_streams` so `take_streamer` sees both atomically.
                 free_ptr(self.next_streamer.swap(Box::into_raw(Box::new(streamer)), AcqRel));
                 free_ptr(self.next_streams.swap(Box::into_raw(Box::new(streams)), AcqRel));
@@ -135,7 +145,9 @@ impl Choice {
         let c = self.chosen();
         let tables = prepare_any(&c.model, c.source, c.samples.clone(), rate);
         let streaming = if c.samples.as_ref().is_some_and(SampleBank::has_streams) {
-            Streamer::new().ok().map(|(streamer, streams)| {
+            let rings = ring_budget();
+            Streamer::with_capacity(rings).ok().map(|(streamer, streams)| {
+                self.stream_rings.store(streams.capacity(), Release);
                 self.streaming.store(true, Release);
                 (Box::new(streamer), Box::new(streams))
             })
@@ -152,10 +164,22 @@ impl Choice {
     pub fn uses_streaming(&self) -> bool {
         self.streaming.load(Relaxed) || self.chosen().samples.as_ref().is_some_and(SampleBank::has_streams)
     }
+    /// [main-thread] Stream ring capacity allocated (or budgeted on activation) for this instance, or 0 if not streaming.
+    pub fn stream_rings(&self) -> usize {
+        let active = self.stream_rings.load(Acquire);
+        if active > 0 {
+            active
+        } else if self.uses_streaming() {
+            ring_budget()
+        } else {
+            0
+        }
+    }
     /// [main-thread]
     pub fn deactivate(&self) {
         self.rate.store(0, Relaxed);
         self.streaming.store(false, Release);
+        self.stream_rings.store(0, Release);
         free(self.next.swap(null_mut(), AcqRel));
         free_ptr(self.next_streams.swap(null_mut(), AcqRel));
         free_ptr(self.next_streamer.swap(null_mut(), AcqRel));
