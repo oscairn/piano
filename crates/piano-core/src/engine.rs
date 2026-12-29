@@ -476,6 +476,11 @@ impl Engine<Sampled> {
     pub fn stream_pool_exhausted(&self) -> u64 {
         self.source.stream_pool_exhausted()
     }
+
+    /// Number of stream rings stolen from quietest/oldest releasing (or sustained) streaming voices.
+    pub fn stream_rings_stolen(&self) -> u64 {
+        self.source.stream_rings_stolen()
+    }
 }
 
 impl Engine<AnySource> {
@@ -506,6 +511,11 @@ impl Engine<AnySource> {
     /// Number of streaming strikes that fell back to their resident attack head because the stream ring pool was full.
     pub fn stream_pool_exhausted(&self) -> u64 {
         self.source.stream_pool_exhausted()
+    }
+
+    /// Number of stream rings stolen from quietest/oldest releasing (or sustained) streaming voices.
+    pub fn stream_rings_stolen(&self) -> u64 {
+        self.source.stream_rings_stolen()
     }
 }
 
@@ -712,15 +722,19 @@ impl<S: Source> Engine<S> {
             return;
         }
         self.wake = true;
+        let lands = FIRST_KEY + key as u8 <= self.model.damper.highest;
+        let pedal = self.pedal_lift(p);
         let mut released_peak = None::<f32>;
-        for v in self.voices.iter_mut() {
+        for (slot, v) in self.voices.iter_mut().enumerate() {
             if v.active && usize::from(v.key) == key && core::mem::take(&mut v.held) && !v.caught {
                 released_peak = Some(released_peak.map_or(v.peak, |m| m.max(v.peak)));
+                if lands && pedal < 1.0 {
+                    self.source.on_release(slot);
+                }
             }
         }
         if let Some(peak) = released_peak {
-            let lands = FIRST_KEY + key as u8 <= self.model.damper.highest;
-            if lands && self.pedal_lift(p) < 0.5 {
+            if lands && pedal < 0.5 {
                 self.damper_noise += (0.35 + (2.0 * peak).min(0.65)) * gain(p.damper_noise_db);
             }
         }
@@ -735,7 +749,11 @@ impl<S: Source> Engine<S> {
         let key = v.key;
         let peak = v.peak;
         let lands = FIRST_KEY + key <= self.model.damper.highest;
-        if lands && self.pedal_lift(p) < 0.5 {
+        let pedal = self.pedal_lift(p);
+        if lands && pedal < 1.0 {
+            self.source.on_release(slot);
+        }
+        if lands && pedal < 0.5 {
             self.damper_noise += (0.35 + (2.0 * peak).min(0.65)) * gain(p.damper_noise_db);
         }
     }

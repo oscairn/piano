@@ -152,7 +152,11 @@ struct Slot {
     active: bool,
     fading: bool,
     streaming: bool,
+    /// Waiting for a freed stream ring after stealing a victim voice's ring; plays from RAM head until upgraded.
+    pending_stream: bool,
     head_truncated: bool,
+    damped: bool,
+    born: u64,
     sample: u16,
     channels: u8,
     step_f32: f32,
@@ -178,7 +182,10 @@ impl Slot {
             active: false,
             fading: false,
             streaming: false,
+            pending_stream: false,
             head_truncated: false,
+            damped: false,
+            born: 0,
             sample: 0,
             channels: 1,
             step_f32: 1.0,
@@ -205,7 +212,9 @@ impl Slot {
         }
         self.reader = Reader::default();
         self.streaming = false;
+        self.pending_stream = false;
         self.head_truncated = false;
+        self.damped = false;
         self.active = false;
     }
 }
@@ -250,8 +259,10 @@ pub struct Sampled {
     heads: Box<Heads<{ MAX_POLYPHONY + 4 }>>,
     stream_window: Box<Window>,
     ram_window: Box<[f32; RAM_WINDOW_LEN]>,
+    strike_seq: u64,
     stream_underruns: u64,
     stream_pool_exhausted: u64,
+    stream_rings_stolen: u64,
 }
 
 impl Drop for Sampled {
@@ -294,9 +305,68 @@ impl Sampled {
         self.stream_underruns
     }
 
-    /// Number of streaming strikes that fell back to their resident attack head because the stream ring pool was full.
+    /// Number of streaming strikes that fell back to their resident attack head because the stream ring pool was full
+    /// and no ring could be acquired before the head ended.
     pub fn stream_pool_exhausted(&self) -> u64 {
         self.stream_pool_exhausted
+    }
+
+    /// Number of stream rings stolen from quietest/oldest releasing (or sustained) streaming voices.
+    pub fn stream_rings_stolen(&self) -> u64 {
+        self.stream_rings_stolen
+    }
+
+    /// Steals a stream ring from the quietest/oldest releasing (damped) streaming voice, or if none is releasing,
+    /// from the quietest/oldest sustained streaming voice. Smoothly fades out the victim over ~3 ms so its ring
+    /// is released cleanly with zero clicks while the new note plays its preloaded attack head.
+    fn steal_stream_ring(&mut self, exclude_slot: usize, rate: f32) -> bool {
+        let Some(streams) = self.streams.as_deref() else {
+            return false;
+        };
+        let cap = streams.capacity();
+        let in_use = self.slots.iter().enumerate().filter(|&(i, s)| i != exclude_slot && s.active && !s.fading && (s.streaming || s.pending_stream)).count();
+        if in_use < cap {
+            // At least one ring is already RELEASED (or held by a fading voice about to release it).
+            return true;
+        }
+        let fade_frames = (0.003 * rate).clamp(32.0, 256.0);
+        let rank = |s: &Slot| (u8::from(!s.damped), s.gain * s.env * s.fade, s.born);
+        let cmp = |a: &Slot, b: &Slot| {
+            let (ra, rb) = (rank(a), rank(b));
+            ra.0.cmp(&rb.0).then_with(|| ra.1.total_cmp(&rb.1)).then_with(|| ra.2.cmp(&rb.2))
+        };
+        let victim = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| i != exclude_slot && s.active && s.streaming && !s.fading)
+            .min_by(|(_, a), (_, b)| cmp(a, b))
+            .map(|(i, _)| i);
+        if let Some(idx) = victim {
+            let v = &mut self.slots[idx];
+            v.fading = true;
+            v.fade_step = v.fade / fade_frames;
+            self.stream_rings_stolen += 1;
+            return true;
+        }
+        // If every active streaming voice is already fading (e.g. a burst > 2*cap notes in one block),
+        // steal the queue spot from the quietest/oldest pending_stream voice.
+        let pending_victim = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|&(i, s)| i != exclude_slot && s.active && s.pending_stream && !s.fading)
+            .min_by(|(_, a), (_, b)| cmp(a, b))
+            .map(|(i, _)| i);
+        if let Some(idx) = pending_victim {
+            let v = &mut self.slots[idx];
+            v.pending_stream = false;
+            v.fading = true;
+            v.fade_step = v.fade / fade_frames;
+            self.stream_rings_stolen += 1;
+            return true;
+        }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -309,6 +379,7 @@ impl Sampled {
         stream_window: &mut Window,
         ram_window: &mut [f32; RAM_WINDOW_LEN],
         stream_underruns: &mut u64,
+        stream_pool_exhausted: &mut u64,
         damping: f32,
         out: &mut [f32],
     ) {
@@ -316,6 +387,7 @@ impl Sampled {
         if n == 0 || !slot.active {
             return;
         }
+        slot.damped = damping < 1.0;
         if !slot.looped && (heads.position(slot_idx) >> 32) >= i64::from(slot.end) {
             slot.stop(streams.as_deref_mut());
             return;
@@ -330,6 +402,23 @@ impl Sampled {
         bases[1] = heads.idle::<C>(SCRATCH + 1);
         bases[2] = heads.idle::<C>(SCRATCH + 2);
         bases[3] = heads.idle::<C>(SCRATCH + 3);
+
+        // If this voice stole a ring and is playing its preloaded RAM head while waiting for the freed ring,
+        // upgrade seamlessly to streaming as soon as a ring becomes FREE (before reaching the head boundary).
+        if slot.pending_stream && !slot.fading && (heads.position(SCRATCH) >> 32) < i64::from(slot.end) {
+            if let Some(st) = streams.as_deref_mut() {
+                // SAFETY: `view` lives in `Prepared::notes` and stays in place until `on_model_change` or `reset`
+                // stops and clears all readers.
+                if let Some(r) = unsafe { Reader::start(view, st) } {
+                    slot.reader = r;
+                    slot.streaming = true;
+                    slot.pending_stream = false;
+                    slot.head_truncated = false;
+                    slot.end = view.frames();
+                    slot.looped = view.looped().is_some();
+                }
+            }
+        }
 
         if slot.streaming {
             let Some(st) = streams.as_deref_mut() else {
@@ -355,6 +444,10 @@ impl Sampled {
             if slot.head_truncated && !slot.fading {
                 let remaining_out = ((i64::from(slot.end) - (pos >> 32)) as f32 / slot.step_f32.max(0.01)).max(1.0);
                 if remaining_out <= 256.0 + n as f32 {
+                    if slot.pending_stream {
+                        slot.pending_stream = false;
+                        *stream_pool_exhausted += 1;
+                    }
                     slot.fading = true;
                     slot.fade_step = slot.fade / remaining_out.clamp(16.0, 256.0);
                 }
@@ -424,6 +517,7 @@ impl Sampled {
                     &mut self.stream_window,
                     &mut self.ram_window,
                     &mut self.stream_underruns,
+                    &mut self.stream_pool_exhausted,
                     damping,
                     chunk,
                 );
@@ -437,6 +531,7 @@ impl Sampled {
                     &mut self.stream_window,
                     &mut self.ram_window,
                     &mut self.stream_underruns,
+                    &mut self.stream_pool_exhausted,
                     damping,
                     chunk,
                 );
@@ -457,8 +552,10 @@ impl Source for Sampled {
             heads: Box::new(Heads::default()),
             stream_window: Box::new(Window::default()),
             ram_window: Box::new([0.0; RAM_WINDOW_LEN]),
+            strike_seq: 0,
             stream_underruns: 0,
             stream_pool_exhausted: 0,
+            stream_rings_stolen: 0,
         }
     }
 
@@ -511,8 +608,10 @@ impl Source for Sampled {
         self.heads.start(slot_idx);
         self.heads.set_step(slot_idx, f64::from(step_f32), 0, true);
         let step_fp = (f64::from(step_f32) * 4_294_967_296.0 + 0.5) as i64;
+        self.strike_seq = self.strike_seq.wrapping_add(1);
+        let born = self.strike_seq;
 
-        let (streaming, head_truncated, reader, start, end, looped) = if view.streams() {
+        let (streaming, pending_stream, head_truncated, reader, start, end, looped) = if view.streams() {
             let has_pool = self.streams.is_some();
             let reader = self.streams.as_deref_mut().and_then(|streams| {
                 // SAFETY: `view` lives in `Prepared::notes` and stays in place until `on_model_change` or `reset`
@@ -520,13 +619,19 @@ impl Source for Sampled {
                 unsafe { Reader::start(view, streams) }
             });
             match reader {
-                Some(r) => (true, false, r, 0, view.frames(), view.looped().is_some()),
-                // Pool exhausted or no stream pool attached: play the resident head and fade out cleanly before its end.
+                Some(r) => (true, false, false, r, 0, view.frames(), view.looped().is_some()),
+                // Pool full: steal the ring from the quietest/oldest releasing (or sustained) streaming voice
+                // and play the resident attack head until the freed ring is ready, with `head_truncated` as fallback.
                 None => {
-                    if has_pool {
-                        self.stream_pool_exhausted += 1;
+                    let head_end = view.looped().map_or(view.head(), |l| view.head().min(l.start));
+                    if has_pool && self.steal_stream_ring(slot_idx, tables.rate) {
+                        (false, true, true, Reader::default(), 0, head_end, false)
+                    } else {
+                        if has_pool {
+                            self.stream_pool_exhausted += 1;
+                        }
+                        (false, false, true, Reader::default(), 0, head_end, false)
                     }
-                    (false, true, Reader::default(), 0, view.head(), false)
                 }
             }
         } else {
@@ -534,14 +639,17 @@ impl Source for Sampled {
             let start = region.start.min(total.saturating_sub(1));
             let end = if region.end == 0 || region.end > total { total } else { region.end };
             let looped = region.looped && region.loop_end > region.loop_start && region.loop_end <= end;
-            (false, false, Reader::default(), start, end, looped)
+            (false, false, false, Reader::default(), start, end, looped)
         };
 
         self.slots[slot_idx] = Slot {
             active: true,
             fading: false,
             streaming,
+            pending_stream,
             head_truncated,
+            damped: false,
+            born,
             sample: region.sample,
             channels: view.channels(),
             step_f32,
@@ -588,6 +696,12 @@ impl Source for Sampled {
                     slot.stop(None);
                 }
             }
+        }
+    }
+
+    fn on_release(&mut self, slot: usize) {
+        if let Some(s) = self.slots.get_mut(slot) {
+            s.damped = true;
         }
     }
 
@@ -643,9 +757,15 @@ impl AnySource {
         self.sampled.stream_underruns()
     }
 
-    /// Number of streaming strikes that fell back to their resident attack head because the stream ring pool was full.
+    /// Number of streaming strikes that fell back to their resident attack head because the stream ring pool was full
+    /// and no ring could be acquired before the head ended.
     pub fn stream_pool_exhausted(&self) -> u64 {
         self.sampled.stream_pool_exhausted()
+    }
+
+    /// Number of stream rings stolen from quietest/oldest releasing (or sustained) streaming voices.
+    pub fn stream_rings_stolen(&self) -> u64 {
+        self.sampled.stream_rings_stolen()
     }
 }
 
@@ -693,8 +813,178 @@ impl Source for AnySource {
         self.sampled.reset();
     }
 
+    fn on_release(&mut self, slot: usize) {
+        self.sampled.on_release(slot);
+    }
+
     fn on_model_change(&mut self) {
         // Clear sampled slots at the fade-out boundary so stale sample indices are never read from a new bank.
         self.sampled.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use oscairn_sample_playback::stream::{streams_with_capacity, IoState};
+    use oscairn_sample_playback::view::{GUARD_PRE, OVERREAD};
+
+    fn make_streaming_tables(rate: f64, head: u32, total: u32) -> SampleTables {
+        let len = (GUARD_PRE + head + OVERREAD) as usize;
+        let mut pcm = vec![0i16; len];
+        // Smooth 220 Hz sine wave in the head so step discontinuity checks catch any click.
+        for f in 0..head as usize {
+            let phase = core::f64::consts::TAU * 220.0 * f as f64 / rate;
+            pcm[GUARD_PRE as usize + f] = (crate::math::sin(phase) * 16_000.0) as i16;
+        }
+        let dummy_src: oscairn_sample_playback::stream::Source = Arc::new(0u32);
+        let view = SampleView::new(Arc::new(pcm), total, head, 1, rate as f32).unwrap().with_stream(dummy_src);
+        let region = SampleRegion {
+            key_lo: 0,
+            key_hi: 127,
+            vel_lo: 1,
+            vel_hi: 127,
+            root: 60,
+            transpose: 0,
+            tune_cents: 0.0,
+            gain: 1.0,
+            pan: 0.0,
+            start: 0,
+            end: total,
+            loop_start: 0,
+            loop_end: 0,
+            looped: false,
+            sample: 0,
+        };
+        let bank = SampleBank { samples: vec![view], regions: vec![region], soft_regions: Vec::new() };
+        SampleTables::new(&Model::oscairn(), bank, rate)
+    }
+
+    fn default_strike(touch: f32) -> Strike {
+        Strike { speed: 2.0, hardness: 1.0, strike_point: 1.0, detune: 1.0, decay: 1.0, tune: 1.0, soft: 0.0, touch }
+    }
+
+    #[test]
+    fn ring_stealing_prefers_quietest_oldest_releasing_then_sustained() {
+        let rate = 48_000.0;
+        let tables = make_streaming_tables(rate, 4096, 16384);
+        let (streams, mut io) = streams_with_capacity(4, None);
+        let mut sampled = Sampled::new();
+        sampled.set_streams(Box::new(streams));
+
+        // Fill all 4 rings: slots 0 & 3 sustained (vel 0.8), slot 1 damped (vel 0.8), slot 2 damped (vel 0.3).
+        sampled.strike(0, 48, &tables, &default_strike(0.8));
+        sampled.strike(1, 48, &tables, &default_strike(0.8));
+        sampled.strike(2, 48, &tables, &default_strike(0.3));
+        sampled.strike(3, 48, &tables, &default_strike(0.8));
+        sampled.on_release(1);
+        sampled.on_release(2);
+        for k in 0..4 {
+            let _ = io.poll(k);
+        }
+
+        // Render 4 blocks of 64 frames; slots 1 & 2 are damped.
+        let mut buf = [0.0f32; 64];
+        for _ in 0..4 {
+            sampled.render(0, 48, &tables, 1.0, 0.0, &mut buf, &mut []);
+            sampled.render(1, 48, &tables, 0.998, 0.0, &mut buf, &mut []);
+            sampled.render(2, 48, &tables, 0.998, 0.0, &mut buf, &mut []);
+            sampled.render(3, 48, &tables, 1.0, 0.0, &mut buf, &mut []);
+        }
+
+        // 5th voice must steal from slot 2 (quietest damped voice), not 0, 1, or 3.
+        sampled.strike(4, 48, &tables, &default_strike(0.8));
+        assert_eq!(sampled.stream_rings_stolen(), 1);
+        assert!(sampled.slots[2].fading, "quietest damped voice (slot 2) must be stolen first");
+        assert!(!sampled.slots[0].fading && !sampled.slots[1].fading && !sampled.slots[3].fading);
+        assert!(sampled.slots[4].pending_stream);
+
+        // Render 4 blocks (256 frames > 144-frame 3 ms fade) so slot 2 fades smoothly to 0 and releases its ring.
+        let mut max_step = 0.0f32;
+        let mut prev = 0.0f32;
+        for blk in 0..4 {
+            buf.fill(0.0);
+            sampled.render(2, 48, &tables, 0.998, 0.0, &mut buf, &mut []);
+            for (i, &s) in buf.iter().enumerate() {
+                if blk > 0 || i > 0 {
+                    max_step = max_step.max((s - prev).abs());
+                }
+                prev = s;
+            }
+            sampled.render(4, 48, &tables, 1.0, 0.0, &mut buf, &mut []);
+        }
+        assert!(!sampled.slots[2].active, "stolen victim must finish its smooth fade and stop");
+        assert!(max_step < 0.05, "stolen victim fade-out clicked: max_step={max_step}");
+
+        // I/O thread polls RELEASED -> FREE.
+        for k in 0..4 {
+            let _ = io.poll(k);
+        }
+        // Next render upgrades slot 4 seamlessly to streaming!
+        buf.fill(0.0);
+        sampled.render(4, 48, &tables, 1.0, 0.0, &mut buf, &mut []);
+        assert!(sampled.slots[4].streaming && !sampled.slots[4].pending_stream && !sampled.slots[4].head_truncated);
+        assert_eq!(sampled.stream_pool_exhausted(), 0);
+
+        // 6th voice must steal from slot 1 (the remaining damped voice), not sustained slots 0, 3, 4.
+        sampled.strike(5, 48, &tables, &default_strike(0.8));
+        assert_eq!(sampled.stream_rings_stolen(), 2);
+        assert!(sampled.slots[1].fading, "remaining damped voice (slot 1) must be stolen before sustained voices");
+        assert!(!sampled.slots[0].fading && !sampled.slots[3].fading && !sampled.slots[4].fading);
+        for _ in 0..4 {
+            sampled.render(1, 48, &tables, 0.998, 0.0, &mut buf, &mut []);
+            sampled.render(5, 48, &tables, 1.0, 0.0, &mut buf, &mut []);
+        }
+        for k in 0..4 {
+            let _ = io.poll(k);
+        }
+        sampled.render(5, 48, &tables, 1.0, 0.0, &mut buf, &mut []);
+        assert!(sampled.slots[5].streaming);
+
+        // Now all 4 active streaming voices (0, 3, 4, 5) are sustained at vel 0.8.
+        // 7th voice must steal from slot 0 (oldest sustained voice, smallest `born`).
+        sampled.strike(6, 48, &tables, &default_strike(0.8));
+        assert_eq!(sampled.stream_rings_stolen(), 3);
+        assert!(sampled.slots[0].fading, "oldest sustained voice (slot 0) must be stolen when none are damped");
+        assert!(!sampled.slots[3].fading && !sampled.slots[4].fading && !sampled.slots[5].fading);
+    }
+
+    #[test]
+    fn head_truncated_fallback_fades_cleanly_if_no_ring_becomes_free() {
+        let rate = 48_000.0;
+        let head = 2048u32;
+        let tables = make_streaming_tables(rate, head, 16384);
+        let (streams, mut io) = streams_with_capacity(2, None);
+        let mut sampled = Sampled::new();
+        sampled.set_streams(Box::new(streams));
+
+        sampled.strike(0, 48, &tables, &default_strike(0.8));
+        sampled.strike(1, 48, &tables, &default_strike(0.8));
+        for k in 0..2 {
+            assert!(matches!(io.poll(k), IoState::Started));
+        }
+
+        // Strike 3rd voice; steals from slot 0, but we intentionally DO NOT poll `io` so no ring ever becomes FREE.
+        sampled.strike(2, 48, &tables, &default_strike(0.8));
+        assert!(sampled.slots[2].pending_stream);
+
+        let mut buf = [0.0f32; 64];
+        let mut max_step = 0.0f32;
+        let mut prev = 0.0f32;
+        for blk in 0..40 {
+            buf.fill(0.0);
+            sampled.render(2, 48, &tables, 1.0, 0.0, &mut buf, &mut []);
+            for (i, &s) in buf.iter().enumerate() {
+                assert!(s.is_finite());
+                if blk > 0 || i > 0 {
+                    max_step = max_step.max((s - prev).abs());
+                }
+                prev = s;
+            }
+        }
+        assert!(!sampled.slots[2].active, "head_truncated fallback must smoothly end the voice before head end");
+        assert_eq!(sampled.stream_pool_exhausted(), 1);
+        assert!(max_step < 0.05, "head_truncated fallback clicked: max_step={max_step}");
     }
 }

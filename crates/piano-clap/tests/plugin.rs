@@ -1094,9 +1094,11 @@ fn large_model_over_128_mib_loads_streams_with_no_alloc_and_accurate_memory() {
         info
     };
     assert_eq!(mem_after.asset_bytes, preload_bytes, "oscairn.memory asset_bytes must match preload RAM bytes");
-    assert!(
-        mem_after.context_bytes >= mem_before.context_bytes + oscairn_sample_playback::stream::POOL_BYTES as u64,
-        "context_bytes must account for stream ring pool when streaming"
+    let expected_pool = oscairn_sample_playback::stream::pool_bytes_for(oscairn_sample_io::default_ring_budget(128, 256)) as u64;
+    assert_eq!(
+        mem_after.context_bytes,
+        mem_before.context_bytes + expected_pool,
+        "context_bytes must report exact pool_bytes_for(default_ring_budget(128, 256)) when streaming"
     );
 
     // Strike a note, wait for I/O thread to fill rings, and play 200 blocks (25,600 frames > 12,000-frame head) with no_alloc.
@@ -1259,12 +1261,22 @@ fn high_polyphony_streaming_and_pool_exhaustion_are_clean() {
         eng.strike(key, 0.5, &params);
         eng.release(key, &params);
     }
-    assert_eq!(eng.stream_pool_exhausted(), 4, "voices beyond STREAMS=128 should fall back to resident head");
+    assert_eq!(eng.stream_rings_stolen(), 4, "voices beyond STREAMS=128 should steal rings from oldest voices");
 
-    // Render 200 blocks (25,600 frames > 12,000-frame head) with zero audio-thread allocations and zero underruns.
+    // Render 4 blocks (~10.7 ms) so the 4 stolen voices finish their 3 ms fade and release their rings,
+    // then settle the I/O thread so the 4 new voices acquire the freed rings in deterministic offline mode.
     let mut left = [0.0f32; 128];
     let mut right = [0.0f32; 128];
     let mut peak = 0.0f32;
+    for _ in 0..4 {
+        eng.render(&params, &mut left, &mut right, |_, _| {});
+        if eng.take_stream_wake() {
+            streamer.wake();
+        }
+    }
+    oscairn_sample_io::hooks::settle();
+
+    // Render 200 blocks (25,600 frames > 12,000-frame head) with zero audio-thread allocations and zero underruns.
     for _ in 0..200 {
         eng.render(&params, &mut left, &mut right, |_, _| {});
         if eng.take_stream_wake() {
@@ -1278,7 +1290,175 @@ fn high_polyphony_streaming_and_pool_exhaustion_are_clean() {
     let after = COUNT.with(Cell::get);
     assert_eq!(after, before, "high-polyphony streaming must not allocate on the audio thread");
     assert_eq!(eng.stream_underruns(), 0, "offline 128-voice streaming must have zero underruns");
+    assert_eq!(eng.stream_pool_exhausted(), 0, "all 4 ring-stealing voices must acquire freed rings without truncating");
     assert!(peak > 0.05);
+
+    drop(eng);
+    drop(streamer);
+}
+
+#[test]
+fn ring_aware_voice_stealing_under_small_pool_is_clean_and_click_free() {
+    let _guard = STREAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = Folder::new("small-pool-ring-steal");
+
+    // 24 distinct smooth sine-wave samples, each 49,152 frames (~1.02 s at 48 kHz, > 250 ms preload head).
+    let num_samples = 24usize;
+    let frames_per_sample = 49_152u32;
+    let pack_path = folder.0.join("steal24.osp");
+    let ids = {
+        use samplepack::pack::{self, IndexEntry, RecordParams, VerifyScratch, PAGE};
+        let mut file = vec![0u8; PAGE];
+        pack::write_pack_header(&mut file).unwrap();
+        let mut vs = VerifyScratch::new();
+        let mut entries = Vec::with_capacity(num_samples);
+        let mut ids = Vec::with_capacity(num_samples);
+        for i in 0..num_samples {
+            let hz = 220.0 + (i as f64) * 20.0;
+            let pcm: Vec<i16> = (0..frames_per_sample as usize).map(|n| ((std::f64::consts::TAU * hz * n as f64 / 48_000.0).sin() * 8_000.0) as i16).collect();
+            let (fd, tbl) = encode_verbatim_flac(&pcm);
+            let p = RecordParams {
+                channels: 1,
+                rate: 48_000,
+                block_size: 256,
+                frames: frames_per_sample,
+                window: 0,
+                credit: "ring steal integration test",
+                frame_data: &fd,
+                table: &tbl,
+            };
+            let len = pack::record_len(&p).unwrap();
+            let offset = file.len() as u64;
+            let mut rec = vec![0u8; len];
+            let info = pack::write_record(&p, &mut vs, &mut rec).unwrap();
+            file.extend_from_slice(&rec);
+            entries.push(IndexEntry { id: info.id, offset, length: len as u64, preload: PAGE as u64 });
+            ids.push(info.id);
+        }
+        let tlen = pack::trailer_len(entries.len()).unwrap();
+        let toff = file.len() as u64;
+        let mut trailer = vec![0u8; tlen];
+        pack::write_trailer(&entries, toff, &mut trailer).unwrap();
+        file.extend_from_slice(&trailer);
+        std::fs::write(&pack_path, &file).unwrap();
+        ids
+    };
+    {
+        use samplepack::waveform::{self, KeyBank};
+        let banks: Vec<KeyBank> = (0..num_samples)
+            .map(|i| {
+                let key = 36 + i as u8;
+                KeyBank { key_lo: key, key_hi: key, vel_lo: 1, vel_hi: 127, root: key, sample: i as u16, ..Default::default() }
+            })
+            .collect();
+        let len = waveform::file_len(&banks, &ids).unwrap();
+        let mut buf = vec![0u8; len];
+        waveform::build(&banks, &ids, &mut buf).unwrap();
+        std::fs::write(folder.0.join("steal24.owf"), &buf).unwrap();
+    }
+
+    let spec = model::NotesSpec { waveform: model::WaveformRef::Local("steal24.owf".into()), pedal_down: false, soft: None };
+    let (bank, _) = model::load_samples(&spec, &folder.0, &model::NoResolver).unwrap();
+    assert!(bank.has_streams());
+
+    let core_model = oscairn_piano_core::Model::oscairn();
+    let mut eng = oscairn_piano_core::Engine::<oscairn_piano_core::AnySource>::new(oscairn_piano_core::prepare_any(
+        &core_model,
+        oscairn_piano_core::SourceKind::Sampled,
+        Some(bank),
+        48_000.0,
+    ));
+    // Small 16-ring pool for 24 notes.
+    let (streamer, streams) = oscairn_sample_io::Streamer::with_capacity(16).unwrap();
+    assert_eq!(streams.capacity(), 16);
+    eng.set_streams(Box::new(streams));
+    eng.offline_switch().unwrap().set(true);
+
+    let params = oscairn_piano_core::Params { damper_noise_db: -60.0, pedal_noise_db: -60.0, ..oscairn_piano_core::Params::default() };
+    let mut held_slots = [0usize; 8];
+    let mut released_slots = [0usize; 8];
+    let mut new_slots = [0usize; 8];
+    let mut ended_slots = [false; oscairn_piano_core::MAX_POLYPHONY];
+
+    let before = COUNT.with(Cell::get);
+
+    // Strike 16 notes (fills all 16 rings): first 8 are held, next 8 are released (damping).
+    for (idx, dst) in held_slots.iter_mut().enumerate() {
+        *dst = eng.strike((36 - 12) + idx, 0.7, &params);
+    }
+    for (idx, dst) in released_slots.iter_mut().enumerate() {
+        let key = (36 - 12) + 8 + idx;
+        *dst = eng.strike(key, 0.5, &params);
+        eng.release(key, &params);
+    }
+
+    let mut left = [0.0f32; 128];
+    let mut right = [0.0f32; 128];
+    // Render 20 blocks (~53 ms) so the 8 released notes are actively damping.
+    for _ in 0..20 {
+        eng.render(&params, &mut left, &mut right, |_, _| {});
+        if eng.take_stream_wake() {
+            streamer.wake();
+        }
+    }
+
+    // Strike 8 new notes (total 24 > 16 rings): must steal the 8 releasing voices' rings, not the 8 held ones.
+    for (idx, dst) in new_slots.iter_mut().enumerate() {
+        *dst = eng.strike((36 - 12) + 16 + idx, 0.7, &params);
+    }
+    assert_eq!(eng.stream_rings_stolen(), 8, "8 new notes must steal 8 rings from the releasing voices");
+
+    let mut max_step = 0.0f32;
+    let mut prev_l = left[127];
+    let mut prev_r = right[127];
+    // Render 4 blocks (~10.7 ms) so the 8 stolen releasing voices finish their 3 ms fade smoothly.
+    for _ in 0..4 {
+        eng.render(&params, &mut left, &mut right, |slot, _| ended_slots[slot] = true);
+        if eng.take_stream_wake() {
+            streamer.wake();
+        }
+        for i in 0..128 {
+            assert!(left[i].is_finite() && right[i].is_finite());
+            max_step = max_step.max((left[i] - prev_l).abs()).max((right[i] - prev_r).abs());
+            prev_l = left[i];
+            prev_r = right[i];
+        }
+    }
+    // Wait for I/O thread to reclaim the 8 released rings (RELEASED -> FREE) in deterministic offline mode.
+    oscairn_sample_io::hooks::settle();
+
+    // Render 220 more blocks (28,160 frames > 12,000-frame 250 ms preload head) and check audio continuity.
+    let mut tail_peak = 0.0f32;
+    for blk in 0..220 {
+        eng.render(&params, &mut left, &mut right, |slot, _| ended_slots[slot] = true);
+        if eng.take_stream_wake() {
+            streamer.wake();
+        }
+        for i in 0..128 {
+            assert!(left[i].is_finite() && right[i].is_finite());
+            max_step = max_step.max((left[i] - prev_l).abs()).max((right[i] - prev_r).abs());
+            prev_l = left[i];
+            prev_r = right[i];
+            if blk >= 150 {
+                tail_peak = tail_peak.max(left[i].abs()).max(right[i].abs());
+            }
+        }
+    }
+
+    let after = COUNT.with(Cell::get);
+    assert_eq!(after, before, "ring-aware voice stealing must not allocate on the audio thread");
+    assert_eq!(eng.stream_underruns(), 0, "zero underruns expected after ring stealing");
+    assert_eq!(eng.stream_pool_exhausted(), 0, "zero head truncations expected when stealing succeeds");
+    assert!(tail_peak > 0.05, "new and held voices must sustain cleanly past 250 ms head, got {tail_peak}");
+    assert!(max_step < 0.25, "stealing and stream handoff must be click-free, max_step={max_step}");
+
+    // Every one of the 8 released voices ended; none of the 8 held or 8 newly struck voices ended.
+    for &s in &released_slots {
+        assert!(ended_slots[s], "released voice slot {s} should have been stolen and ended");
+    }
+    for &s in held_slots.iter().chain(&new_slots) {
+        assert!(!ended_slots[s], "held/new voice slot {s} should still be sustaining");
+    }
 
     drop(eng);
     drop(streamer);

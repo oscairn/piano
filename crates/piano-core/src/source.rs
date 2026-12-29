@@ -45,6 +45,8 @@ pub trait Source {
     /// Scales what sounds, at once (0 ends it).
     fn scale(&mut self, slot: usize, gain: f32);
     fn reset(&mut self);
+    /// Called when a voice's key is released and its damper begins to fall.
+    fn on_release(&mut self, _slot: usize) {}
     /// Called at the silent boundary when the engine swaps to a new prepared model.
     fn on_model_change(&mut self) {}
 }
