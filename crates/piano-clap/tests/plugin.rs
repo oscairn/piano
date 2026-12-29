@@ -1278,12 +1278,11 @@ fn high_polyphony_streaming_and_pool_exhaustion_are_clean() {
     // and all active rings stay filled deterministically without blocking on offline Condvar waits.
     oscairn_sample_io::hooks::settle();
 
-    // Render 200 blocks (25,600 frames > 12,000-frame head) in 16-block batches (2,048 frames < RING_FRAMES - MARGIN)
+    // Render 204 blocks (26,112 frames > 12,000-frame head) in 6-block batches (768 frames < RING_FRAMES - 2*1024 - MARGIN)
     // with zero audio-thread allocations and zero underruns.
-    for batch in 0..13 {
-        let blocks = if batch == 12 { 8 } else { 16 };
+    for _ in 0..34 {
         let b0 = COUNT.with(Cell::get);
-        for _ in 0..blocks {
+        for _ in 0..6 {
             eng.render(&params, &mut left, &mut right, |_, _| {});
             if eng.take_stream_wake() {
                 streamer.wake();
@@ -1435,12 +1434,13 @@ fn ring_aware_voice_stealing_under_small_pool_is_clean_and_click_free() {
     // Wait for I/O thread to reclaim the 8 released rings (RELEASED -> FREE) outside the audio-thread alloc check.
     oscairn_sample_io::hooks::settle();
 
-    // Render 224 more blocks (28,672 frames > 12,000-frame 250 ms preload head) in 16-block batches.
+    // Render 228 more blocks (29,184 frames > 12,000-frame 250 ms preload head) in 6-block batches
+    // (768 frames < RING_FRAMES - 1024 - 256 - MARGIN) so rings never approach MARGIN between settles.
     let mut tail_peak = 0.0f32;
-    for batch in 0..14 {
+    for batch in 0..38 {
         let b0 = COUNT.with(Cell::get);
-        for sub in 0..16 {
-            let blk = batch * 16 + sub;
+        for sub in 0..6 {
+            let blk = batch * 6 + sub;
             eng.render(&params, &mut left, &mut right, |slot, _| ended_slots[slot] = true);
             if eng.take_stream_wake() {
                 streamer.wake();
