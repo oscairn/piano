@@ -12,6 +12,7 @@ The `oscairn/packages` `state-check` job plays these same files against publishe
 - `0.2.0`: polyphony to 256, hybrid and sampled models; the last version without Lid and Mic Position (24 parameters).
 - `0.3.0`: phantom partials, duplex scale, Lid and Mic Position (26 parameters); model format 2.
 - `0.3.2`: v0.3.2 release (26 parameters; model format 2).
+- `0.4.0`: v0.4.0 release (`oscairn/samplepack` disk streaming; 26 parameters; model format 2).
 
 ## The files
 
