@@ -890,11 +890,8 @@ fn streamed_playback_is_bit_exact_with_ram_resident() {
     }
 
     let spec = model::NotesSpec { waveform: model::WaveformRef::Local("notes.owf".into()), pedal_down: false, soft: None };
-    let (ram_bank, _) =
-        model::load_samples_with_policy(&spec, &folder.0, &model::NoResolver, model::LoadPolicy { stream_threshold_bytes: u64::MAX, ..Default::default() })
-            .unwrap();
-    let (stream_bank, _) =
-        model::load_samples_with_policy(&spec, &folder.0, &model::NoResolver, model::LoadPolicy { stream_threshold_bytes: 0, ..Default::default() }).unwrap();
+    let (ram_bank, _) = model::load_samples_with_policy(&spec, &folder.0, &model::NoResolver, model::LoadPolicy { whole: true, ..Default::default() }).unwrap();
+    let (stream_bank, _) = model::load_samples_with_policy(&spec, &folder.0, &model::NoResolver, model::LoadPolicy::default()).unwrap();
 
     assert!(!ram_bank.has_streams());
     assert!(stream_bank.has_streams());
@@ -948,44 +945,52 @@ fn streamed_playback_is_bit_exact_with_ram_resident() {
 }
 
 #[test]
-fn short_samples_and_small_banks_stay_ram_resident_with_zero_stream_wakes() {
+fn short_samples_stay_ram_resident_and_long_samples_stream_per_sample() {
     let _guard = STREAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let folder = Folder::new("short-ram-fast-path");
+    let folder = Folder::new("per-sample-stream");
 
-    // Part A: Small bank (<< 64 MiB) stays 100% RAM-resident with zero disk-thread wakeups.
     let sine = |frames: usize, hz: f64| -> Vec<i16> {
         (0..frames).map(|i| (0.6 * (std::f64::consts::TAU * hz * i as f64 / 48_000.0).sin() * 24_000.0) as i16).collect()
     };
-    let ids = write_synthetic_pack(&folder.0.join("small.osp"), &[sine(20_480, 440.0), sine(20_480, 880.0)]);
-    write_synthetic_waveform(&folder.0.join("small.owf"), &ids);
-    let doc_path = folder.0.join("small.json");
-    let text = format!(
-        r#"{{"format": "{}", "version": 1, "info": {{"id": "com.example.smallbank", "name": "Small"}}, "source": "sampled", "notes": {{"waveform": "small.owf"}}}}"#,
-        model::FORMAT
-    );
-    std::fs::write(&doc_path, text).unwrap();
 
-    let (_, bank, _) = model::load(&doc_path, &model::NoResolver).unwrap();
-    assert!(!bank.unwrap().has_streams(), "small bank <= 64 MiB must stay 100% RAM-resident");
-
-    let mut r = Rig::new();
-    let it = item("com.example.smallbank", &"f".repeat(64), &doc_path);
-    r.choose(MODEL_PICKER, model::FORMAT, Some(&it)).unwrap();
-    let wakes_before = oscairn_sample_io::hooks::wakes();
-    let (p0, _, _) = r.block(&[on(1, 69, 0.8)]);
-    let (p1, _, _) = r.blocks(180);
-    assert!(p0.max(p1) > 0.05);
-    assert_eq!(oscairn_sample_io::hooks::wakes(), wakes_before, "RAM-resident bank must trigger zero disk-thread wakeups");
-
-    // Part B: Short samples (< 250 ms preload window) stay RAM-resident even when streaming threshold is 0.
+    // Part A: Short samples (<= 250 ms preload window) stay 100% RAM-resident with zero Streamer / disk-thread wakes.
     let short_dir = folder.0.join("short");
     std::fs::create_dir_all(&short_dir).unwrap();
     let short_ids = write_synthetic_pack(&short_dir.join("short.osp"), &[sine(4096, 440.0), sine(4096, 880.0)]);
     write_synthetic_waveform(&short_dir.join("short.owf"), &short_ids);
-    let spec = model::NotesSpec { waveform: model::WaveformRef::Local("short.owf".into()), pedal_down: false, soft: None };
-    let (short_bank, _) =
-        model::load_samples_with_policy(&spec, &short_dir, &model::NoResolver, model::LoadPolicy { stream_threshold_bytes: 0, ..Default::default() }).unwrap();
-    assert!(!short_bank.has_streams(), "samples shorter than preload window must stay RAM-resident");
+    let short_doc = short_dir.join("short.json");
+    let text = format!(
+        r#"{{"format": "{}", "version": 1, "info": {{"id": "com.example.shortbank", "name": "Short"}}, "source": "sampled", "notes": {{"waveform": "short.owf"}}}}"#,
+        model::FORMAT
+    );
+    std::fs::write(&short_doc, text).unwrap();
+
+    let (_, short_bank, _) = model::load(&short_doc, &model::NoResolver).unwrap();
+    assert!(!short_bank.unwrap().has_streams(), "samples <= preload_frames must stay 100% RAM-resident");
+
+    let mut r = Rig::new();
+    let it = item("com.example.shortbank", &"f".repeat(64), &short_doc);
+    r.choose(MODEL_PICKER, model::FORMAT, Some(&it)).unwrap();
+    let wakes_before = oscairn_sample_io::hooks::wakes();
+    let (p0, _, _) = r.block(&[on(1, 69, 0.8)]);
+    let (p1, _, _) = r.blocks(40);
+    assert!(p0.max(p1) > 0.05);
+    assert_eq!(oscairn_sample_io::hooks::wakes(), wakes_before, "RAM-resident bank must trigger zero disk-thread wakeups");
+
+    // Part B: Long samples (> 250 ms preload window) stream automatically regardless of small total bank size.
+    let long_ids = write_synthetic_pack(&folder.0.join("small_long.osp"), &[sine(20_480, 440.0), sine(20_480, 880.0)]);
+    write_synthetic_waveform(&folder.0.join("small_long.owf"), &long_ids);
+    let long_doc = folder.0.join("small_long.json");
+    let text = format!(
+        r#"{{"format": "{}", "version": 1, "info": {{"id": "com.example.smalllong", "name": "SmallLong"}}, "source": "sampled", "notes": {{"waveform": "small_long.owf"}}}}"#,
+        model::FORMAT
+    );
+    std::fs::write(&long_doc, text).unwrap();
+
+    let (_, long_bank, _) = model::load(&long_doc, &model::NoResolver).unwrap();
+    let long_bank = long_bank.unwrap();
+    assert!(long_bank.has_streams(), "samples > preload_frames must stream regardless of total bank size");
+    assert!(long_bank.bytes() < 20_480 * 2 * 2, "streamed bank should only preload attack heads");
 }
 
 #[test]
@@ -1119,8 +1124,7 @@ fn stream_underrun_fades_out_cleanly_without_allocs() {
     write_synthetic_waveform(&folder.0.join("underrun.owf"), &ids);
 
     let spec = model::NotesSpec { waveform: model::WaveformRef::Local("underrun.owf".into()), pedal_down: false, soft: None };
-    let (bank, _) =
-        model::load_samples_with_policy(&spec, &folder.0, &model::NoResolver, model::LoadPolicy { stream_threshold_bytes: 0, ..Default::default() }).unwrap();
+    let (bank, _) = model::load_samples_with_policy(&spec, &folder.0, &model::NoResolver, model::LoadPolicy::default()).unwrap();
     assert!(bank.has_streams());
 
     let core_model = oscairn_piano_core::Model::oscairn();
@@ -1169,4 +1173,407 @@ fn stream_underrun_fades_out_cleanly_without_allocs() {
 
     drop(eng);
     drop(streamer);
+}
+
+#[test]
+fn high_polyphony_streaming_and_pool_exhaustion_are_clean() {
+    let _guard = STREAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = Folder::new("high-polyphony-stream");
+
+    // 64 samples * 49,152 frames (~1.02 s at 48 kHz, > 250 ms preload head) encoded with constant-subframe FLAC.
+    let num_samples = 64usize;
+    let blocks_per_sample = 48usize; // 48 * 1024 = 49,152 frames
+    let frames_per_sample = (blocks_per_sample * 1024) as u32;
+    let pack_path = folder.0.join("poly.osp");
+    let ids = {
+        use samplepack::pack::{self, IndexEntry, RecordParams, VerifyScratch, PAGE};
+        let mut file = vec![0u8; PAGE];
+        pack::write_pack_header(&mut file).unwrap();
+        let mut vs = VerifyScratch::new();
+        let mut entries = Vec::with_capacity(num_samples);
+        let mut ids = Vec::with_capacity(num_samples);
+        for i in 0..num_samples {
+            let amp = 3000 + (i as i16) * 40;
+            let (fd, tbl) = encode_constant_flac_blocks(blocks_per_sample, amp);
+            let p = RecordParams {
+                channels: 1,
+                rate: 48_000,
+                block_size: 1024,
+                frames: frames_per_sample,
+                window: 0,
+                credit: "high polyphony test",
+                frame_data: &fd,
+                table: &tbl,
+            };
+            let len = pack::record_len(&p).unwrap();
+            let offset = file.len() as u64;
+            let mut rec = vec![0u8; len];
+            let info = pack::write_record(&p, &mut vs, &mut rec).unwrap();
+            file.extend_from_slice(&rec);
+            entries.push(IndexEntry { id: info.id, offset, length: len as u64, preload: PAGE as u64 });
+            ids.push(info.id);
+        }
+        let tlen = pack::trailer_len(entries.len()).unwrap();
+        let toff = file.len() as u64;
+        let mut trailer = vec![0u8; tlen];
+        pack::write_trailer(&entries, toff, &mut trailer).unwrap();
+        file.extend_from_slice(&trailer);
+        std::fs::write(&pack_path, &file).unwrap();
+        ids
+    };
+    {
+        use samplepack::waveform::{self, KeyBank};
+        let banks: Vec<KeyBank> = (0..num_samples)
+            .map(|i| {
+                let key = 21 + i as u8;
+                KeyBank { key_lo: key, key_hi: key, vel_lo: 1, vel_hi: 127, root: key, sample: i as u16, ..Default::default() }
+            })
+            .collect();
+        let len = waveform::file_len(&banks, &ids).unwrap();
+        let mut buf = vec![0u8; len];
+        waveform::build(&banks, &ids, &mut buf).unwrap();
+        std::fs::write(folder.0.join("poly.owf"), &buf).unwrap();
+    }
+
+    let spec = model::NotesSpec { waveform: model::WaveformRef::Local("poly.owf".into()), pedal_down: false, soft: None };
+    let (bank, _) = model::load_samples(&spec, &folder.0, &model::NoResolver).unwrap();
+    assert!(bank.has_streams(), "long samples must stream per sample");
+
+    let core_model = oscairn_piano_core::Model::oscairn();
+    let mut eng = oscairn_piano_core::Engine::<oscairn_piano_core::AnySource>::new(oscairn_piano_core::prepare_any(
+        &core_model,
+        oscairn_piano_core::SourceKind::Sampled,
+        Some(bank),
+        48_000.0,
+    ));
+    let (streamer, streams) = oscairn_sample_io::Streamer::new().unwrap();
+    eng.set_streams(Box::new(streams));
+    eng.offline_switch().unwrap().set(true);
+
+    let params = oscairn_piano_core::Params::default();
+    let before = COUNT.with(Cell::get);
+    eng.set_sustain(1.0, &params);
+    // Strike 132 simultaneous voices (exceeding STREAMS = 128 by 4) across 64 keys.
+    for i in 0..132 {
+        let key = (21 - 12) + (i % num_samples);
+        eng.strike(key, 0.5, &params);
+        eng.release(key, &params);
+    }
+    assert_eq!(eng.stream_pool_exhausted(), 4, "voices beyond STREAMS=128 should fall back to resident head");
+
+    // Render 200 blocks (25,600 frames > 12,000-frame head) with zero audio-thread allocations and zero underruns.
+    let mut left = [0.0f32; 128];
+    let mut right = [0.0f32; 128];
+    let mut peak = 0.0f32;
+    for _ in 0..200 {
+        eng.render(&params, &mut left, &mut right, |_, _| {});
+        if eng.take_stream_wake() {
+            streamer.wake();
+        }
+        assert!(left.iter().chain(&right).all(|x| x.is_finite()));
+        for &s in left.iter().chain(&right) {
+            peak = peak.max(s.abs());
+        }
+    }
+    let after = COUNT.with(Cell::get);
+    assert_eq!(after, before, "high-polyphony streaming must not allocate on the audio thread");
+    assert_eq!(eng.stream_underruns(), 0, "offline 128-voice streaming must have zero underruns");
+    assert!(peak > 0.05);
+
+    drop(eng);
+    drop(streamer);
+}
+
+/// Encodes stereo 48 kHz 16-bit interleaved PCM into verbatim 1024-sample FLAC blocks (realistic disk I/O + CRC).
+fn encode_verbatim_flac_stereo_1024(pcm: &[i16]) -> (Vec<u8>, Vec<u32>) {
+    use samplepack::flac;
+    let mut data = Vec::with_capacity(pcm.len() * 2 + (pcm.len() / 2048) * 16);
+    let mut table = Vec::with_capacity(pcm.len() / 2048 + 1);
+    table.push(0u32);
+    for (idx, chunk) in pcm.chunks(1024 * 2).enumerate() {
+        // 1024 samples (bcode=10), 48 kHz (rcode=10), independent stereo (ch=1), 16-bit (4).
+        let mut frame = Vec::with_capacity(16 + chunk.len() * 2);
+        frame.extend_from_slice(&[0xFF, 0xF8, (10 << 4) | 10, (1 << 4) | (4 << 1)]);
+        let mut num = [0u8; 7];
+        let nlen = flac::coded_number(idx as u32, &mut num);
+        frame.extend_from_slice(&num[..nlen]);
+        frame.push(flac::crc8(&frame));
+        for ch in 0..2 {
+            frame.push(0x02);
+            for pair in chunk.chunks_exact(2) {
+                frame.extend_from_slice(&pair[ch].to_be_bytes());
+            }
+        }
+        let crc = flac::crc16(&frame);
+        frame.extend_from_slice(&crc.to_be_bytes());
+        data.extend_from_slice(&frame);
+        table.push(data.len() as u32);
+    }
+    (data, table)
+}
+
+#[test]
+#[ignore = "release-mode streaming & high-polyphony benchmark"]
+fn bench_per_sample_streaming_and_high_polyphony() {
+    use std::time::{Duration, Instant};
+
+    let _guard = STREAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = Folder::new("bench-per-sample-stream");
+
+    // 1. Build a realistic 64 MiB multi-sample stereo 48 kHz .osp piano bank:
+    //    64 samples * 262,144 frames (5.46 s) * 2 ch * 2 bytes = 64.0 MiB decoded PCM.
+    let num_samples = 64usize;
+    let frames_per_sample = 262_144u32;
+    let pack_path = folder.0.join("piano64m.osp");
+    let ids = {
+        use samplepack::pack::{self, IndexEntry, RecordParams, VerifyScratch, PAGE};
+        let mut file = vec![0u8; PAGE];
+        pack::write_pack_header(&mut file).unwrap();
+        let mut vs = VerifyScratch::new();
+        let mut entries = Vec::with_capacity(num_samples);
+        let mut ids = Vec::with_capacity(num_samples);
+        for i in 0..num_samples {
+            let midi = 28 + i as u8;
+            let hz = 440.0 * 2.0f64.powf((f64::from(midi) - 69.0) / 12.0);
+            let mut pcm = Vec::with_capacity(frames_per_sample as usize * 2);
+            for n in 0..frames_per_sample as usize {
+                let t = n as f64 / 48_000.0;
+                let env = (-t * 0.6).exp() * 8_000.0;
+                let s1 = (std::f64::consts::TAU * hz * t).sin();
+                let s2 = 0.35 * (std::f64::consts::TAU * 2.0 * hz * t).sin();
+                let l = ((s1 + s2) * env) as i16;
+                let r = ((s1 - 0.5 * s2) * env) as i16;
+                pcm.push(l);
+                pcm.push(r);
+            }
+            let (fd, tbl) = encode_verbatim_flac_stereo_1024(&pcm);
+            let p = RecordParams {
+                channels: 2,
+                rate: 48_000,
+                block_size: 1024,
+                frames: frames_per_sample,
+                window: 0,
+                credit: "64 MiB benchmark",
+                frame_data: &fd,
+                table: &tbl,
+            };
+            let len = pack::record_len(&p).unwrap();
+            let offset = file.len() as u64;
+            let mut rec = vec![0u8; len];
+            let info = pack::write_record(&p, &mut vs, &mut rec).unwrap();
+            file.extend_from_slice(&rec);
+            entries.push(IndexEntry { id: info.id, offset, length: len as u64, preload: PAGE as u64 });
+            ids.push(info.id);
+        }
+        let tlen = pack::trailer_len(entries.len()).unwrap();
+        let toff = file.len() as u64;
+        let mut trailer = vec![0u8; tlen];
+        pack::write_trailer(&entries, toff, &mut trailer).unwrap();
+        file.extend_from_slice(&trailer);
+        std::fs::write(&pack_path, &file).unwrap();
+        ids
+    };
+    {
+        use samplepack::waveform::{self, KeyBank};
+        let banks: Vec<KeyBank> = (0..num_samples)
+            .map(|i| {
+                let key = 28 + i as u8;
+                KeyBank { key_lo: key, key_hi: key, vel_lo: 1, vel_hi: 127, root: key, sample: i as u16, ..Default::default() }
+            })
+            .collect();
+        let len = waveform::file_len(&banks, &ids).unwrap();
+        let mut buf = vec![0u8; len];
+        waveform::build(&banks, &ids, &mut buf).unwrap();
+        std::fs::write(folder.0.join("piano64m.owf"), &buf).unwrap();
+    }
+
+    // 2. Build a short hybrid onset bank (88 keys * 8,192 frames (~171 ms) * stereo = ~2.75 MiB).
+    let onset_dir = folder.0.join("onset");
+    std::fs::create_dir_all(&onset_dir).unwrap();
+    let onset_frames = 8_192u32;
+    let onset_ids = {
+        use samplepack::pack::{self, IndexEntry, RecordParams, VerifyScratch, PAGE};
+        let mut file = vec![0u8; PAGE];
+        pack::write_pack_header(&mut file).unwrap();
+        let mut vs = VerifyScratch::new();
+        let mut entries = Vec::with_capacity(88);
+        let mut ids = Vec::with_capacity(88);
+        for i in 0..88usize {
+            let hz = 100.0 + i as f64 * 15.0;
+            let mut pcm = Vec::with_capacity(onset_frames as usize * 2);
+            for n in 0..onset_frames as usize {
+                let t = n as f64 / 48_000.0;
+                let env = (-t * 25.0).exp() * 14_000.0;
+                let v = ((std::f64::consts::TAU * hz * t).sin() * env) as i16;
+                pcm.push(v);
+                pcm.push(v);
+            }
+            let (fd, tbl) = encode_verbatim_flac_stereo_1024(&pcm);
+            let p = RecordParams {
+                channels: 2,
+                rate: 48_000,
+                block_size: 1024,
+                frames: onset_frames,
+                window: 0,
+                credit: "onset benchmark",
+                frame_data: &fd,
+                table: &tbl,
+            };
+            let len = pack::record_len(&p).unwrap();
+            let offset = file.len() as u64;
+            let mut rec = vec![0u8; len];
+            let info = pack::write_record(&p, &mut vs, &mut rec).unwrap();
+            file.extend_from_slice(&rec);
+            entries.push(IndexEntry { id: info.id, offset, length: len as u64, preload: PAGE as u64 });
+            ids.push(info.id);
+        }
+        let tlen = pack::trailer_len(entries.len()).unwrap();
+        let toff = file.len() as u64;
+        let mut trailer = vec![0u8; tlen];
+        pack::write_trailer(&entries, toff, &mut trailer).unwrap();
+        file.extend_from_slice(&trailer);
+        std::fs::write(onset_dir.join("onset.osp"), &file).unwrap();
+        ids
+    };
+    {
+        use samplepack::waveform::{self, KeyBank};
+        let banks: Vec<KeyBank> = (0..88usize)
+            .map(|i| {
+                let key = 21 + i as u8;
+                KeyBank { key_lo: key, key_hi: key, vel_lo: 1, vel_hi: 127, root: key, sample: i as u16, ..Default::default() }
+            })
+            .collect();
+        let len = waveform::file_len(&banks, &onset_ids).unwrap();
+        let mut buf = vec![0u8; len];
+        waveform::build(&banks, &onset_ids, &mut buf).unwrap();
+        std::fs::write(onset_dir.join("onset.owf"), &buf).unwrap();
+    }
+
+    // --- Benchmark A: Load time & RAM footprint ---
+    let spec64 = model::NotesSpec { waveform: model::WaveformRef::Local("piano64m.owf".into()), pedal_down: false, soft: None };
+    let t0 = Instant::now();
+    let (ram_bank, _) =
+        model::load_samples_with_policy(&spec64, &folder.0, &model::NoResolver, model::LoadPolicy { whole: true, ..Default::default() }).unwrap();
+    let ram_load_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let ram_bytes = ram_bank.bytes();
+    drop(ram_bank);
+
+    let t1 = Instant::now();
+    let (stream_bank, _) = model::load_samples_with_policy(&spec64, &folder.0, &model::NoResolver, model::LoadPolicy::default()).unwrap();
+    let stream_load_ms = t1.elapsed().as_secs_f64() * 1e3;
+    let stream_bytes = stream_bank.bytes();
+
+    let spec_onset = model::NotesSpec { waveform: model::WaveformRef::Local("onset.owf".into()), pedal_down: false, soft: None };
+    let t2 = Instant::now();
+    let (onset_bank, _) = model::load_samples_with_policy(&spec_onset, &onset_dir, &model::NoResolver, model::LoadPolicy::default()).unwrap();
+    let onset_load_ms = t2.elapsed().as_secs_f64() * 1e3;
+    let onset_bytes = onset_bank.bytes();
+    let onset_streams = onset_bank.has_streams();
+
+    eprintln!("\n=== BENCHMARK: LOAD TIME & RAM FOOTPRINT ===");
+    eprintln!("64 MiB piano (old whole-RAM):       load={ram_load_ms:.2} ms, RAM={:.2} MiB", ram_bytes as f64 / (1024.0 * 1024.0));
+    eprintln!(
+        "64 MiB piano (per-sample stream):   load={stream_load_ms:.2} ms, RAM={:.2} MiB, has_streams={}",
+        stream_bytes as f64 / (1024.0 * 1024.0),
+        stream_bank.has_streams()
+    );
+    eprintln!(
+        "Short hybrid onset (88x171ms):      load={onset_load_ms:.2} ms, RAM={:.2} MiB, has_streams={onset_streams}",
+        onset_bytes as f64 / (1024.0 * 1024.0)
+    );
+    assert!(!onset_streams);
+    assert!(stream_bank.has_streams());
+
+    // --- Benchmark B & C: Audio-thread CPU + High-polyphony stress test (real-time 48 kHz pacing) ---
+    eprintln!("\n=== BENCHMARK: AUDIO-THREAD CPU & HIGH-POLYPHONY STREAMING (48 kHz, 128-frame blocks, budget=2666.7 us) ===");
+    let core_model = oscairn_piano_core::Model::oscairn();
+    let params = oscairn_piano_core::Params::default();
+    let block_dur = Duration::from_secs_f64(128.0 / 48_000.0);
+
+    for &(label, voices, stride_blocks) in &[
+        ("16-voice chord", 16usize, 0usize),
+        ("64-voice glissando (sustain)", 64, 1),
+        ("96-voice glissando (sustain)", 96, 1),
+        ("128-voice glissando (sustain)", 128, 1),
+        ("128-voice simultaneous burst", 128, 0),
+        ("140-voice overflow (>128 rings)", 140, 1),
+    ] {
+        let mut eng = oscairn_piano_core::Engine::<oscairn_piano_core::AnySource>::new(oscairn_piano_core::prepare_any(
+            &core_model,
+            oscairn_piano_core::SourceKind::Sampled,
+            Some(stream_bank.clone()),
+            48_000.0,
+        ));
+        let (streamer, streams) = oscairn_sample_io::Streamer::new().unwrap();
+        eng.set_streams(Box::new(streams));
+        eng.set_sustain(1.0, &params);
+
+        let total_blocks = 650usize; // ~1.73 s at 48 kHz (well past 250 ms head = block 94)
+        let mut struck = 0usize;
+        let mut block_us = Vec::with_capacity(total_blocks);
+        let mut left = [0.0f32; 128];
+        let mut right = [0.0f32; 128];
+        let mut peak = 0.0f32;
+        let mut max_delta = 0.0f32;
+        let mut prev_l = 0.0f32;
+        let mut prev_r = 0.0f32;
+        let mut ended = 0usize;
+
+        let start_wall = Instant::now();
+        for blk in 0..total_blocks {
+            if stride_blocks == 0 && blk == 0 {
+                while struck < voices {
+                    let key = (28 - 12) + (struck % num_samples);
+                    eng.strike(key, 0.35, &params);
+                    eng.release(key, &params);
+                    struck += 1;
+                }
+            } else if stride_blocks > 0 && struck < voices && blk % stride_blocks == 0 {
+                let key = (28 - 12) + (struck % num_samples);
+                eng.strike(key, 0.35, &params);
+                eng.release(key, &params);
+                struck += 1;
+            }
+
+            let tb = Instant::now();
+            eng.render(&params, &mut left, &mut right, |_, _| ended += 1);
+            if eng.take_stream_wake() {
+                streamer.wake();
+            }
+            let elapsed_us = tb.elapsed().as_secs_f64() * 1e6;
+            // Record CPU once all voices are active and streaming (after block 120, past 250 ms head).
+            if blk >= 120 {
+                block_us.push(elapsed_us);
+            }
+
+            for i in 0..128 {
+                assert!(left[i].is_finite() && right[i].is_finite());
+                peak = peak.max(left[i].abs()).max(right[i].abs());
+                if blk >= 120 {
+                    max_delta = max_delta.max((left[i] - prev_l).abs()).max((right[i] - prev_r).abs());
+                }
+                prev_l = left[i];
+                prev_r = right[i];
+            }
+
+            // Pace to real-time 48 kHz audio clock so the I/O thread experiences realistic deadlines.
+            let target = start_wall + block_dur * (blk as u32 + 1);
+            if let Some(rem) = target.checked_duration_since(Instant::now()) {
+                std::thread::sleep(rem);
+            }
+        }
+
+        block_us.sort_by(f64::total_cmp);
+        let mean_us = block_us.iter().sum::<f64>() / block_us.len() as f64;
+        let p99_us = block_us[(block_us.len() * 99 / 100).min(block_us.len() - 1)];
+        let max_us = *block_us.last().unwrap();
+        let underruns = eng.stream_underruns();
+        let exhausted = eng.stream_pool_exhausted();
+        eprintln!(
+            "{label:32} | mean={mean_us:6.1} us | p99={p99_us:6.1} us | max={max_us:6.1} us | underruns={underruns} | pool_exhausted={exhausted} | ended={ended} | peak={peak:.3} | max_delta={max_delta:.4}"
+        );
+
+        drop(eng);
+        drop(streamer);
+    }
 }

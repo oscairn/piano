@@ -466,6 +466,16 @@ impl Engine<Sampled> {
     pub fn offline_switch(&self) -> Option<OfflineSwitch> {
         self.source.offline_switch()
     }
+
+    /// Number of streaming voices that experienced a disk-stream underrun (`late()`).
+    pub fn stream_underruns(&self) -> u64 {
+        self.source.stream_underruns()
+    }
+
+    /// Number of streaming strikes that fell back to their resident attack head because the stream ring pool was full.
+    pub fn stream_pool_exhausted(&self) -> u64 {
+        self.source.stream_pool_exhausted()
+    }
 }
 
 impl Engine<AnySource> {
@@ -486,6 +496,16 @@ impl Engine<AnySource> {
     /// Returns an offline render switch if a stream pool is attached.
     pub fn offline_switch(&self) -> Option<OfflineSwitch> {
         self.source.offline_switch()
+    }
+
+    /// Number of streaming voices that experienced a disk-stream underrun (`late()`).
+    pub fn stream_underruns(&self) -> u64 {
+        self.source.stream_underruns()
+    }
+
+    /// Number of streaming strikes that fell back to their resident attack head because the stream ring pool was full.
+    pub fn stream_pool_exhausted(&self) -> u64 {
+        self.source.stream_pool_exhausted()
     }
 }
 

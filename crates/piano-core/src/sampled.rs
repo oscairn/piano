@@ -152,6 +152,7 @@ struct Slot {
     active: bool,
     fading: bool,
     streaming: bool,
+    head_truncated: bool,
     sample: u16,
     channels: u8,
     step_f32: f32,
@@ -177,6 +178,7 @@ impl Slot {
             active: false,
             fading: false,
             streaming: false,
+            head_truncated: false,
             sample: 0,
             channels: 1,
             step_f32: 1.0,
@@ -203,6 +205,7 @@ impl Slot {
         }
         self.reader = Reader::default();
         self.streaming = false;
+        self.head_truncated = false;
         self.active = false;
     }
 }
@@ -247,6 +250,8 @@ pub struct Sampled {
     heads: Box<Heads<{ MAX_POLYPHONY + 4 }>>,
     stream_window: Box<Window>,
     ram_window: Box<[f32; RAM_WINDOW_LEN]>,
+    stream_underruns: u64,
+    stream_pool_exhausted: u64,
 }
 
 impl Drop for Sampled {
@@ -284,6 +289,16 @@ impl Sampled {
         self.streams.as_deref().map(Streams::offline_switch)
     }
 
+    /// Number of streaming voices that experienced a disk-stream underrun (`late()`).
+    pub fn stream_underruns(&self) -> u64 {
+        self.stream_underruns
+    }
+
+    /// Number of streaming strikes that fell back to their resident attack head because the stream ring pool was full.
+    pub fn stream_pool_exhausted(&self) -> u64 {
+        self.stream_pool_exhausted
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_piece<const C: usize>(
         slot_idx: usize,
@@ -293,6 +308,7 @@ impl Sampled {
         heads: &mut Heads<{ MAX_POLYPHONY + 4 }>,
         stream_window: &mut Window,
         ram_window: &mut [f32; RAM_WINDOW_LEN],
+        stream_underruns: &mut u64,
         damping: f32,
         out: &mut [f32],
     ) {
@@ -324,6 +340,7 @@ impl Sampled {
             if slot.reader.late() {
                 slot.reader.give_up();
                 if !slot.fading {
+                    *stream_underruns += 1;
                     slot.fading = true;
                     let fade_frames = (MARGIN as f32 / (2.0 * slot.step_f32.max(1.0))).clamp(16.0, 256.0);
                     slot.fade_step = slot.fade / fade_frames;
@@ -335,6 +352,13 @@ impl Sampled {
                 return;
             };
             let pos = heads.position(SCRATCH);
+            if slot.head_truncated && !slot.fading {
+                let remaining_out = ((i64::from(slot.end) - (pos >> 32)) as f32 / slot.step_f32.max(0.01)).max(1.0);
+                if remaining_out <= 256.0 + n as f32 {
+                    slot.fading = true;
+                    slot.fade_step = slot.fade / remaining_out.clamp(16.0, 256.0);
+                }
+            }
             let last = pos + (n as i64 - 1) * slot.step_fp;
             let lo = (pos >> 32) - Hermite::BEHIND as i64;
             let hi = (last >> 32) + Hermite::AHEAD as i64;
@@ -399,6 +423,7 @@ impl Sampled {
                     &mut self.heads,
                     &mut self.stream_window,
                     &mut self.ram_window,
+                    &mut self.stream_underruns,
                     damping,
                     chunk,
                 );
@@ -411,6 +436,7 @@ impl Sampled {
                     &mut self.heads,
                     &mut self.stream_window,
                     &mut self.ram_window,
+                    &mut self.stream_underruns,
                     damping,
                     chunk,
                 );
@@ -431,6 +457,8 @@ impl Source for Sampled {
             heads: Box::new(Heads::default()),
             stream_window: Box::new(Window::default()),
             ram_window: Box::new([0.0; RAM_WINDOW_LEN]),
+            stream_underruns: 0,
+            stream_pool_exhausted: 0,
         }
     }
 
@@ -484,29 +512,36 @@ impl Source for Sampled {
         self.heads.set_step(slot_idx, f64::from(step_f32), 0, true);
         let step_fp = (f64::from(step_f32) * 4_294_967_296.0 + 0.5) as i64;
 
-        let (streaming, reader, start, end, looped) = if view.streams() {
+        let (streaming, head_truncated, reader, start, end, looped) = if view.streams() {
+            let has_pool = self.streams.is_some();
             let reader = self.streams.as_deref_mut().and_then(|streams| {
                 // SAFETY: `view` lives in `Prepared::notes` and stays in place until `on_model_change` or `reset`
                 // stops and clears all readers.
                 unsafe { Reader::start(view, streams) }
             });
             match reader {
-                Some(r) => (true, r, 0, view.frames(), view.looped().is_some()),
-                // Pool exhausted or no stream pool attached: play the resident head cleanly.
-                None => (false, Reader::default(), 0, view.head(), false),
+                Some(r) => (true, false, r, 0, view.frames(), view.looped().is_some()),
+                // Pool exhausted or no stream pool attached: play the resident head and fade out cleanly before its end.
+                None => {
+                    if has_pool {
+                        self.stream_pool_exhausted += 1;
+                    }
+                    (false, true, Reader::default(), 0, view.head(), false)
+                }
             }
         } else {
             let total = view.frames();
             let start = region.start.min(total.saturating_sub(1));
             let end = if region.end == 0 || region.end > total { total } else { region.end };
             let looped = region.looped && region.loop_end > region.loop_start && region.loop_end <= end;
-            (false, Reader::default(), start, end, looped)
+            (false, false, Reader::default(), start, end, looped)
         };
 
         self.slots[slot_idx] = Slot {
             active: true,
             fading: false,
             streaming,
+            head_truncated,
             sample: region.sample,
             channels: view.channels(),
             step_f32,
@@ -601,6 +636,16 @@ impl AnySource {
     /// Returns an offline render switch if a stream pool is attached.
     pub fn offline_switch(&self) -> Option<OfflineSwitch> {
         self.sampled.offline_switch()
+    }
+
+    /// Number of streaming voices that experienced a disk-stream underrun (`late()`).
+    pub fn stream_underruns(&self) -> u64 {
+        self.sampled.stream_underruns()
+    }
+
+    /// Number of streaming strikes that fell back to their resident attack head because the stream ring pool was full.
+    pub fn stream_pool_exhausted(&self) -> u64 {
+        self.sampled.stream_pool_exhausted()
     }
 }
 
