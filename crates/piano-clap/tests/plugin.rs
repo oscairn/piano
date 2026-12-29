@@ -1250,7 +1250,6 @@ fn high_polyphony_streaming_and_pool_exhaustion_are_clean() {
     ));
     let (streamer, streams) = oscairn_sample_io::Streamer::new().unwrap();
     eng.set_streams(Box::new(streams));
-    eng.offline_switch().unwrap().set(true);
 
     let params = oscairn_piano_core::Params::default();
     let before = COUNT.with(Cell::get);
@@ -1263,8 +1262,7 @@ fn high_polyphony_streaming_and_pool_exhaustion_are_clean() {
     }
     assert_eq!(eng.stream_rings_stolen(), 4, "voices beyond STREAMS=128 should steal rings from oldest voices");
 
-    // Render 4 blocks (~10.7 ms) so the 4 stolen voices finish their 3 ms fade and release their rings,
-    // then settle the I/O thread so the 4 new voices acquire the freed rings in deterministic offline mode.
+    // Render 4 blocks (~10.7 ms) so the 4 stolen voices finish their 3 ms fade and release their rings.
     let mut left = [0.0f32; 128];
     let mut right = [0.0f32; 128];
     let mut peak = 0.0f32;
@@ -1274,22 +1272,31 @@ fn high_polyphony_streaming_and_pool_exhaustion_are_clean() {
             streamer.wake();
         }
     }
+    assert_eq!(COUNT.with(Cell::get), before, "high-polyphony strike and ring stealing must not allocate on the audio thread");
+
+    // Settle the I/O thread outside the audio-thread allocation check so the 4 freed rings become FREE
+    // and all active rings stay filled deterministically without blocking on offline Condvar waits.
     oscairn_sample_io::hooks::settle();
 
-    // Render 200 blocks (25,600 frames > 12,000-frame head) with zero audio-thread allocations and zero underruns.
-    for _ in 0..200 {
-        eng.render(&params, &mut left, &mut right, |_, _| {});
-        if eng.take_stream_wake() {
-            streamer.wake();
+    // Render 200 blocks (25,600 frames > 12,000-frame head) in 16-block batches (2,048 frames < RING_FRAMES - MARGIN)
+    // with zero audio-thread allocations and zero underruns.
+    for batch in 0..13 {
+        let blocks = if batch == 12 { 8 } else { 16 };
+        let b0 = COUNT.with(Cell::get);
+        for _ in 0..blocks {
+            eng.render(&params, &mut left, &mut right, |_, _| {});
+            if eng.take_stream_wake() {
+                streamer.wake();
+            }
+            assert!(left.iter().chain(&right).all(|x| x.is_finite()));
+            for &s in left.iter().chain(&right) {
+                peak = peak.max(s.abs());
+            }
         }
-        assert!(left.iter().chain(&right).all(|x| x.is_finite()));
-        for &s in left.iter().chain(&right) {
-            peak = peak.max(s.abs());
-        }
+        assert_eq!(COUNT.with(Cell::get), b0, "high-polyphony streaming must not allocate on the audio thread");
+        oscairn_sample_io::hooks::settle();
     }
-    let after = COUNT.with(Cell::get);
-    assert_eq!(after, before, "high-polyphony streaming must not allocate on the audio thread");
-    assert_eq!(eng.stream_underruns(), 0, "offline 128-voice streaming must have zero underruns");
+    assert_eq!(eng.stream_underruns(), 0, "128-voice streaming must have zero underruns");
     assert_eq!(eng.stream_pool_exhausted(), 0, "all 4 ring-stealing voices must acquire freed rings without truncating");
     assert!(peak > 0.05);
 
@@ -1372,7 +1379,6 @@ fn ring_aware_voice_stealing_under_small_pool_is_clean_and_click_free() {
     let (streamer, streams) = oscairn_sample_io::Streamer::with_capacity(16).unwrap();
     assert_eq!(streams.capacity(), 16);
     eng.set_streams(Box::new(streams));
-    eng.offline_switch().unwrap().set(true);
 
     let params = oscairn_piano_core::Params { damper_noise_db: -60.0, pedal_noise_db: -60.0, ..oscairn_piano_core::Params::default() };
     let mut held_slots = [0usize; 8];
@@ -1424,29 +1430,35 @@ fn ring_aware_voice_stealing_under_small_pool_is_clean_and_click_free() {
             prev_r = right[i];
         }
     }
-    // Wait for I/O thread to reclaim the 8 released rings (RELEASED -> FREE) in deterministic offline mode.
+    assert_eq!(COUNT.with(Cell::get), before, "ring-aware voice stealing must not allocate on the audio thread");
+
+    // Wait for I/O thread to reclaim the 8 released rings (RELEASED -> FREE) outside the audio-thread alloc check.
     oscairn_sample_io::hooks::settle();
 
-    // Render 220 more blocks (28,160 frames > 12,000-frame 250 ms preload head) and check audio continuity.
+    // Render 224 more blocks (28,672 frames > 12,000-frame 250 ms preload head) in 16-block batches.
     let mut tail_peak = 0.0f32;
-    for blk in 0..220 {
-        eng.render(&params, &mut left, &mut right, |slot, _| ended_slots[slot] = true);
-        if eng.take_stream_wake() {
-            streamer.wake();
-        }
-        for i in 0..128 {
-            assert!(left[i].is_finite() && right[i].is_finite());
-            max_step = max_step.max((left[i] - prev_l).abs()).max((right[i] - prev_r).abs());
-            prev_l = left[i];
-            prev_r = right[i];
-            if blk >= 150 {
-                tail_peak = tail_peak.max(left[i].abs()).max(right[i].abs());
+    for batch in 0..14 {
+        let b0 = COUNT.with(Cell::get);
+        for sub in 0..16 {
+            let blk = batch * 16 + sub;
+            eng.render(&params, &mut left, &mut right, |slot, _| ended_slots[slot] = true);
+            if eng.take_stream_wake() {
+                streamer.wake();
+            }
+            for i in 0..128 {
+                assert!(left[i].is_finite() && right[i].is_finite());
+                max_step = max_step.max((left[i] - prev_l).abs()).max((right[i] - prev_r).abs());
+                prev_l = left[i];
+                prev_r = right[i];
+                if blk >= 150 {
+                    tail_peak = tail_peak.max(left[i].abs()).max(right[i].abs());
+                }
             }
         }
+        assert_eq!(COUNT.with(Cell::get), b0, "streaming after ring stealing must not allocate on the audio thread");
+        oscairn_sample_io::hooks::settle();
     }
 
-    let after = COUNT.with(Cell::get);
-    assert_eq!(after, before, "ring-aware voice stealing must not allocate on the audio thread");
     assert_eq!(eng.stream_underruns(), 0, "zero underruns expected after ring stealing");
     assert_eq!(eng.stream_pool_exhausted(), 0, "zero head truncations expected when stealing succeeds");
     assert!(tail_peak > 0.05, "new and held voices must sustain cleanly past 250 ms head, got {tail_peak}");
