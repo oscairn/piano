@@ -29,20 +29,18 @@ const HIGHEST: u64 = LOWEST + KEYS as u64 - 1;
 const MAX_ONSET: f32 = 1.0;
 /// The largest document read.
 const MAX_BYTES: u64 = 1 << 20;
-/// Total decoded PCM threshold (64 MiB) above which long samples stream sustain tails from disk.
-/// Hybrid and small banks at or below this threshold stay 100% RAM-resident with zero disk-thread wakeups.
-pub const STREAM_THRESHOLD_BYTES: u64 = 64 << 20;
 /// Attack head preload duration (~250 ms) for streamed samples.
+/// Samples at or below this duration (including hybrid onset transients) stay 100% RAM-resident with zero disk-thread wakes.
 pub const PRELOAD_SECONDS: f64 = 0.25;
 /// Maximum total in-RAM preload buffer bytes per model (128 MiB).
 /// For streamed pianos (~250 ms heads), 128 MiB of preload RAM supports multi-GB full-sample pianos.
 pub const MAX_PRELOAD_BYTES: u64 = 128 << 20;
 
-/// Controls when samples stay RAM-resident vs stream sustain tails via `oscairn-sample-io`.
+/// Controls how samples are preloaded vs streamed via `oscairn-sample-io`.
 #[derive(Clone, Copy, Debug)]
 pub struct LoadPolicy {
-    /// Total decoded PCM bytes above which eligible samples stream past their attack head.
-    pub stream_threshold_bytes: u64,
+    /// Decode every sample whole into RAM (nothing streams); used for onsets and differential tests.
+    pub whole: bool,
     /// Attack head duration in seconds for streamed samples.
     pub preload_seconds: f64,
     /// Maximum total in-RAM PCM buffer bytes per model.
@@ -51,7 +49,7 @@ pub struct LoadPolicy {
 
 impl Default for LoadPolicy {
     fn default() -> Self {
-        Self { stream_threshold_bytes: STREAM_THRESHOLD_BYTES, preload_seconds: PRELOAD_SECONDS, max_preload_bytes: MAX_PRELOAD_BYTES }
+        Self { whole: false, preload_seconds: PRELOAD_SECONDS, max_preload_bytes: MAX_PRELOAD_BYTES }
     }
 }
 
@@ -234,8 +232,7 @@ pub fn load(path: &Path, resolver: &dyn SampleResolver) -> Result<(ParsedModel, 
         return Ok((parsed, None, Vec::new()));
     };
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let policy =
-        if parsed.source == SourceKind::Onset { LoadPolicy { stream_threshold_bytes: u64::MAX, ..LoadPolicy::default() } } else { LoadPolicy::default() };
+    let policy = if parsed.source == SourceKind::Onset { LoadPolicy { whole: true, ..LoadPolicy::default() } } else { LoadPolicy::default() };
     let (bank, deps) = load_samples_with_policy(notes, dir, resolver, policy)?;
     if parsed.source == SourceKind::Onset {
         let long = bank.samples.iter().any(|s| s.frames() as f32 > MAX_ONSET * s.rate());
@@ -622,7 +619,6 @@ pub fn load_samples_with_policy(
 
     let mut local_packs: Option<HashMap<[u8; 32], Found>> = None;
     let mut records: Vec<(Record, String)> = Vec::with_capacity(sample_ids.len());
-    let mut total_decoded_bytes: u64 = 0;
 
     for sid in &sample_ids {
         let hex = hex_string(sid);
@@ -634,13 +630,10 @@ pub fn load_samples_with_policy(
             }
         };
         let record = found.check().map_err(|e| format!("sample {hex}: {e}"))?;
-        let info = record.info();
-        total_decoded_bytes = total_decoded_bytes.saturating_add(u64::from(info.frames) * u64::from(info.channels) * 2);
         deps.push(AssetDep { path: format!("sample:{hex}"), sha256: hex.clone() });
         records.push((record, hex));
     }
 
-    let allow_streaming = total_decoded_bytes > policy.stream_threshold_bytes;
     let mut decoder = Decoder::new();
     let mut preload_bytes: u64 = 0;
     type SpanKey = (usize, u32, u32, u32, u32);
@@ -681,7 +674,7 @@ pub fn load_samples_with_policy(
             let frames = end - start;
             let preload_frames = ((f64::from(info.rate) * policy.preload_seconds).round() as u32).max(HEAD_FRAMES);
             let head = if start == 0 { preload_frames.max(info.window_frames) } else { preload_frames };
-            let streams = allow_streaming && matches!(info.block_size, 256 | 512 | 1024) && frames > head;
+            let streams = !policy.whole && matches!(info.block_size, 256 | 512 | 1024) && frames > head;
             let looped =
                 raw.region.looped.then_some(Loop { start: raw.region.loop_start, end: raw.region.loop_end }).filter(|l| l.start < l.end && l.end <= frames);
 
