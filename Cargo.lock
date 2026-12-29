@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "oscairn-piano"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "oscairn-piano-core",
  "oscairn-plugin",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "oscairn-piano-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "libm",
  "oscairn-sample-playback",
@@ -65,7 +65,7 @@ dependencies = [
 [[package]]
 name = "oscairn-sample-io"
 version = "0.1.0"
-source = "git+https://github.com/oscairn/samplepack?rev=c128751d72bdbf69c6c220de0fb839b10efdaa99#c128751d72bdbf69c6c220de0fb839b10efdaa99"
+source = "git+https://github.com/oscairn/samplepack?rev=ff5e38883f18b630024f0a651b53507351078f96#ff5e38883f18b630024f0a651b53507351078f96"
 dependencies = [
  "oscairn-sample-playback",
  "samplepack",
@@ -74,7 +74,7 @@ dependencies = [
 [[package]]
 name = "oscairn-sample-playback"
 version = "0.1.0"
-source = "git+https://github.com/oscairn/samplepack?rev=c128751d72bdbf69c6c220de0fb839b10efdaa99#c128751d72bdbf69c6c220de0fb839b10efdaa99"
+source = "git+https://github.com/oscairn/samplepack?rev=ff5e38883f18b630024f0a651b53507351078f96#ff5e38883f18b630024f0a651b53507351078f96"
 dependencies = [
  "libm",
 ]
@@ -100,7 +100,7 @@ dependencies = [
 [[package]]
 name = "samplepack"
 version = "0.1.0"
-source = "git+https://github.com/oscairn/samplepack?rev=c128751d72bdbf69c6c220de0fb839b10efdaa99#c128751d72bdbf69c6c220de0fb839b10efdaa99"
+source = "git+https://github.com/oscairn/samplepack?rev=ff5e38883f18b630024f0a651b53507351078f96#ff5e38883f18b630024f0a651b53507351078f96"
 
 [[package]]
 name = "serde"
