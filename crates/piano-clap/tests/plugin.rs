@@ -429,8 +429,10 @@ fn write_synthetic_pack(path: &Path, samples: &[Vec<i16>]) -> Vec<[u8; 32]> {
         let offset = file.len() as u64;
         let mut rec = vec![0u8; len];
         let info = pack::write_record(&p, &mut vs, &mut rec).unwrap();
-        file.extend_from_slice(&rec);
-        entries.push(IndexEntry { id: info.id, offset, length: len as u64, preload: PAGE as u64 });
+        if !entries.iter().any(|e: &IndexEntry| e.id == info.id) {
+            file.extend_from_slice(&rec);
+            entries.push(IndexEntry { id: info.id, offset, length: len as u64, preload: PAGE as u64 });
+        }
         ids.push(info.id);
     }
     let tlen = pack::trailer_len(entries.len()).unwrap();
