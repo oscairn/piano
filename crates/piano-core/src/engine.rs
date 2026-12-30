@@ -656,7 +656,8 @@ impl<S: Source> Engine<S> {
         if !self.model.keys.contains(&key) {
             return MAX_POLYPHONY;
         }
-        let touch = powf(velocity.clamp(0.0, 1.0), exp2f(p.velocity_curve * 1.2));
+        let velocity = if velocity.is_finite() { velocity.clamp(0.0, 1.0) } else { 0.0 };
+        let touch = powf(velocity, exp2f(p.velocity_curve * 1.2));
         let slot = if !S::polyphonic_keys(&self.model.notes) {
             if !self.voices[key].active || self.voices[key].fading {
                 self.keep(p.polyphony.min(self.limit).clamp(1, MAX_POLYPHONY) - 1);
@@ -775,6 +776,10 @@ impl<S: Source> Engine<S> {
     }
     /// The voice's volume, 1 for its own.
     pub fn set_volume(&mut self, key: usize, volume: f32) {
+        if !volume.is_finite() {
+            return;
+        }
+        let volume = volume.max(0.0);
         for v in self.voices.iter_mut() {
             if v.active && usize::from(v.key) == key {
                 v.volume = volume;
@@ -783,12 +788,19 @@ impl<S: Source> Engine<S> {
     }
     /// Sets a specific voice slot's volume, 1 for its own.
     pub fn set_voice_volume(&mut self, slot: usize, volume: f32) {
+        if !volume.is_finite() {
+            return;
+        }
         if let Some(v) = self.voices.get_mut(slot) {
-            v.volume = volume;
+            v.volume = volume.max(0.0);
         }
     }
     /// The sustain pedal, 0 (up) to 1.
     pub fn set_sustain(&mut self, position: f32, p: &Params) {
+        if !position.is_finite() {
+            return;
+        }
+        let position = position.clamp(0.0, 1.0);
         self.pedal_noise += (position - self.sustain).abs() * gain(p.pedal_noise_db);
         self.sustain = position;
         self.wake = true;
@@ -804,7 +816,9 @@ impl<S: Source> Engine<S> {
     }
     /// The soft pedal, 0 to 1, for the notes struck from now on.
     pub fn set_soft(&mut self, position: f32) {
-        self.soft = position;
+        if position.is_finite() {
+            self.soft = position.clamp(0.0, 1.0);
+        }
     }
     pub fn release_all(&mut self, p: &Params) {
         for key in 0..KEYS {
@@ -859,8 +873,11 @@ impl<S: Source> Engine<S> {
 
     /// Writes the next samples. `ended` is told each voice that ended, and by which sample.
     pub fn render(&mut self, p: &Params, left: &mut [f32], right: &mut [f32], mut ended: impl FnMut(usize, usize)) {
+        let len = left.len().min(right.len());
+        left[len..].fill(0.0);
+        right[len..].fill(0.0);
         let mut done = 0;
-        for (l, r) in left.chunks_mut(CHUNK).zip(right.chunks_mut(CHUNK)) {
+        for (l, r) in left[..len].chunks_mut(CHUNK).zip(right[..len].chunks_mut(CHUNK)) {
             let at = done + l.len();
             done = at;
             self.run(p, l, r, &mut |key| ended(key, at));
@@ -869,6 +886,9 @@ impl<S: Source> Engine<S> {
 
     fn run(&mut self, p: &Params, left: &mut [f32], right: &mut [f32], ended: &mut impl FnMut(usize)) {
         let n = left.len();
+        if n == 0 {
+            return;
+        }
         let seconds = n as f32 / self.model.rate;
         let mut to = [0.0; GLIDING];
         to[LEVEL] = gain(p.level_db);
@@ -920,7 +940,7 @@ impl<S: Source> Engine<S> {
         let (far_l, far_r) = (&mut far_l[..n], &mut far_r[..n]);
         let itd = self.glide[WIDTH].clamp(0.0, 1.0);
         let curve = self.model.damper.curve;
-        let undamped_from = usize::from(self.model.damper.highest + 1 - FIRST_KEY);
+        let undamped_from = usize::from(self.model.damper.highest.saturating_add(1).saturating_sub(FIRST_KEY));
         let pedaled = powf(1.0 - pedal, curve);
         let mut damping = [1.0; KEYS];
         let mut key_held_or_caught = [false; KEYS];
@@ -938,7 +958,7 @@ impl<S: Source> Engine<S> {
             self.key_lift[key] = if key_held_or_caught[key] || key >= undamped_from { 1.0 } else { (self.key_lift[key] - seconds / DAMPER_FALL).max(0.0) };
             let lies = if self.key_lift[key] <= pedal { pedaled } else { powf(1.0 - self.key_lift[key], curve) };
             self.key_lift[key] = self.key_lift[key].max(pedal);
-            damping[key] = 1.0 - self.model.damping[key] * lies;
+            damping[key] = (1.0 - self.model.damping[key] * lies).clamp(0.0, 1.0);
             if key_active[key] {
                 self.own[key][..n].fill(0.0);
             }
@@ -955,7 +975,7 @@ impl<S: Source> Engine<S> {
             v.lift = if v.held || v.caught || key >= undamped_from { 1.0 } else { (v.lift - seconds / DAMPER_FALL).max(0.0) };
             let lies = if v.lift <= pedal { pedaled } else { powf(1.0 - v.lift, curve) };
             v.lift = v.lift.max(pedal);
-            let voice_damping = 1.0 - self.model.damping[key] * lies;
+            let voice_damping = (1.0 - self.model.damping[key] * lies).clamp(0.0, 1.0);
 
             let buf = &mut voice_buf[..n];
             buf.fill(0.0);
@@ -1198,7 +1218,7 @@ impl<S: Source> Engine<S> {
         }
         if self.damper_noise + self.pedal_noise > 0.0 {
             let rate = self.model.rate;
-            let (damper_fall, pedal_fall) = (1.0 - 55.0 / rate, 1.0 - 14.0 / rate);
+            let (damper_fall, pedal_fall) = ((1.0 - 55.0 / rate).clamp(0.0, 1.0), (1.0 - 14.0 / rate).clamp(0.0, 1.0));
             let color = (TAU as f32 * 900.0 / rate).min(1.0);
             for (i, x) in bridge.iter_mut().enumerate() {
                 self.random = next_random(self.random);
@@ -1224,13 +1244,16 @@ impl<S: Source> Engine<S> {
         let [to_left, to_right] = &mut sums;
         self.board_live = false;
         let g = self.glide;
+        let board_decay = if p.board_decay.is_finite() { p.board_decay.max(0.01) } else { 1.0 };
+        let tail = if g[TAIL].is_finite() { g[TAIL].max(0.01) } else { 1.0 };
         for (state, b) in self.board.iter_mut().zip(&self.model.board) {
             let (mut radius, mut push, mut to_l, mut to_r) = ([0.0; LANES], [0.0; LANES], b.left, b.right);
             for i in 0..LANES {
                 let weight = g[BODY_LOW] + (g[BODY_HIGH] - g[BODY_LOW]) * b.height[i];
                 to_l[i] *= weight;
                 to_r[i] *= weight;
-                let x = b.loss[i] / (p.board_decay * g[TAIL]);
+                // Past 1 the series below would turn a loss into a gain.
+                let x = (b.loss[i] / (board_decay * tail)).min(1.0);
                 radius[i] = 1.0 - x + 0.5 * x * x;
                 // At its own frequency a mode then rises to the level of what drives it.
                 push[i] = 2.0 * x;

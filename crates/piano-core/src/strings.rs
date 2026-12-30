@@ -241,7 +241,7 @@ impl Phantom {
 
     /// Adds what the string's own sound, `string`, gives rise to. False once at rest.
     fn answer(&mut self, damping: f32, string: &[f32], out: &mut [f32]) -> bool {
-        if self.push[0] == 0.0 {
+        if self.push[0] == 0.0 || string.is_empty() {
             return false;
         }
         // A step at every second sample; the first may be due at once.
@@ -438,7 +438,8 @@ impl Voice {
                 let ratio = strike.tune * (1.0 + side * table.detune * strike.detune);
                 let (c, s) = retune(p.c, p.s, p.angle, ratio);
                 // Past 1 the series below would turn a loss into a gain.
-                let x = (p.loss * loss / strike.decay).min(1.0);
+                let decay = if strike.decay.is_finite() { strike.decay.max(0.01) } else { 1.0 };
+                let x = (p.loss * loss / decay).min(1.0);
                 most[g] = (most[g].0.max(p.angle * ratio), most[g].1.max(x));
                 let radius = 1.0 - x + 0.5 * x * x;
                 self.turn[g].c[i] = c * radius;
