@@ -209,7 +209,26 @@ fn open_groups(key: usize) -> Range<usize> {
     }
 }
 
+#[inline]
+fn finite_clamp(value: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn sanitize_rate(rate: f64) -> f64 {
+    if rate.is_finite() {
+        rate.clamp(8_000.0, 768_000.0)
+    } else {
+        48_000.0
+    }
+}
+
 fn prepare_with<S: Source>(model: &Model, rate: f64, notes: S::Tables, sympathetic: bool, board_scale: f32) -> Box<Prepared<S>> {
+    let rate = sanitize_rate(rate);
     let dt = 1.0 / rate;
     let keys = model.keys();
     // What the pickups hear has not been through the board.
@@ -304,17 +323,20 @@ fn prepare_with<S: Source>(model: &Model, rate: f64, notes: S::Tables, sympathet
 }
 
 pub fn prepare(model: &Model, rate: f64) -> Box<Prepared<Modeled>> {
+    let rate = sanitize_rate(rate);
     prepare_with(model, rate, StringTables::new(model, rate), true, BOARD)
 }
 
 /// Prepares a `"sampled"` or `"hybrid"` model for [`Engine<Sampled>`].
 pub fn prepare_sampled(model: &Model, bank: SampleBank, hybrid: bool, rate: f64) -> Box<Prepared<Sampled>> {
+    let rate = sanitize_rate(rate);
     let board_scale = if hybrid { HYBRID_BOARD } else { 0.0 };
     prepare_with(model, rate, SampleTables::new(model, bank, rate), hybrid, board_scale)
 }
 
 /// Prepares any model (`"modeled"`, `"hybrid"` with notes or with onsets, or `"sampled"`) for [`Engine<AnySource>`].
 pub fn prepare_any(model: &Model, kind: SourceKind, bank: Option<SampleBank>, rate: f64) -> Box<Prepared<AnySource>> {
+    let rate = sanitize_rate(rate);
     match kind {
         SourceKind::Modeled => prepare_with(model, rate, AnyTables::Modeled(StringTables::new(model, rate)), true, BOARD),
         SourceKind::Onset => {
@@ -656,8 +678,9 @@ impl<S: Source> Engine<S> {
         if !self.model.keys.contains(&key) {
             return MAX_POLYPHONY;
         }
-        let velocity = if velocity.is_finite() { velocity.clamp(0.0, 1.0) } else { 0.0 };
-        let touch = powf(velocity, exp2f(p.velocity_curve * 1.2));
+        let velocity = finite_clamp(velocity, 0.0, 1.0, 0.0);
+        let velocity_curve = finite_clamp(p.velocity_curve, -1.0, 1.0, 0.0);
+        let touch = powf(velocity, exp2f(velocity_curve * 1.2));
         let slot = if !S::polyphonic_keys(&self.model.notes) {
             if !self.voices[key].active || self.voices[key].fading {
                 self.keep(p.polyphony.min(self.limit).clamp(1, MAX_POLYPHONY) - 1);
@@ -695,17 +718,19 @@ impl<S: Source> Engine<S> {
             slot
         };
         self.wake = true;
-        let soft = self.soft * p.soft_depth;
-        let cents = p.fine_tune_cents + p.stretch * self.model.stretch[key];
+        let soft = self.soft * finite_clamp(p.soft_depth, 0.0, 1.0, 1.0);
+        let fine_tune = finite_clamp(p.fine_tune_cents, -100.0, 100.0, 0.0);
+        let stretch = finite_clamp(p.stretch, 0.0, 2.0, 1.0);
+        let cents = fine_tune + stretch * self.model.stretch[key];
         let speed = SLOWEST * powf(FASTEST / SLOWEST, touch);
         self.thump.0 += self.model.thump.2 * speed / FASTEST;
         let strike = Strike {
             // The soft pedal shifts the action: fewer strings struck, by the felt's softer side.
             speed: speed * (1.0 - 0.25 * soft),
-            hardness: exp2f(4.0 * p.hardness - 1.6 * soft),
-            strike_point: p.strike_point,
-            detune: p.detune,
-            decay: p.decay,
+            hardness: exp2f(4.0 * finite_clamp(p.hardness, -1.0, 1.0, 0.0) - 1.6 * soft),
+            strike_point: finite_clamp(p.strike_point, 0.5, 2.0, 1.0),
+            detune: finite_clamp(p.detune, 0.0, 4.0, 1.0),
+            decay: finite_clamp(p.decay, 0.25, 4.0, 1.0),
             tune: exp2f(cents / 1200.0),
             soft,
             touch,
@@ -868,7 +893,8 @@ impl<S: Source> Engine<S> {
 
     fn pedal_lift(&self, p: &Params) -> f32 {
         let d = &self.model.damper;
-        ((self.sustain - d.start - p.half_pedal) / (d.end - d.start)).clamp(0.0, 1.0)
+        let half_pedal = finite_clamp(p.half_pedal, -0.5, 0.5, 0.0);
+        ((self.sustain - d.start - half_pedal) / (d.end - d.start)).clamp(0.0, 1.0)
     }
 
     /// Writes the next samples. `ended` is told each voice that ended, and by which sample.
@@ -896,16 +922,21 @@ impl<S: Source> Engine<S> {
         to[PEDAL_RESONANCE] = gain(p.pedal_resonance_db);
         to[BOARD_LEVEL] = gain(p.board_db);
         let place = p.mic.min(MICS - 1);
-        let (mic, body, shut) = (&PLACES[place], self.model.mics[place], 1.0 - p.lid.clamp(0.0, 1.0));
-        to[WIDTH] = p.width * mic.width;
+        let (mic, body, shut) = (&PLACES[place], self.model.mics[place], 1.0 - finite_clamp(p.lid, 0.0, 1.0, 1.0));
+        let tone = finite_clamp(p.tone, -1.0, 1.0, 0.0);
+        let low_db = finite_clamp(p.low_db, -12.0, 12.0, 0.0);
+        let mid_db = finite_clamp(p.mid_db, -12.0, 12.0, 0.0);
+        let mid_hz = finite_clamp(p.mid_hz, 200.0, 4000.0, 1000.0);
+        let high_db = finite_clamp(p.high_db, -12.0, 12.0, 0.0);
+        to[WIDTH] = finite_clamp(p.width, 0.0, 2.0, 1.0) * mic.width;
         to[BODY_LOW] = gain(body.low + LID_LOW * shut);
         to[BODY_HIGH] = gain(body.high + LID_HIGH * shut);
         to[DIRECT] = gain(mic.direct);
         to[TAIL] = mic.tail;
-        to[LOW] = p.low_db - 6.0 * p.tone;
-        to[MID] = p.mid_db;
-        to[MID_HZ] = p.mid_hz;
-        to[HIGH] = p.high_db + 6.0 * p.tone + mic.shelf + LID_SHELF * shut;
+        to[LOW] = low_db - 6.0 * tone;
+        to[MID] = mid_db;
+        to[MID_HZ] = mid_hz;
+        to[HIGH] = high_db + 6.0 * tone + mic.shelf + LID_SHELF * shut;
         to[PEDAL] = self.pedal_lift(p);
         if self.is_silent() {
             self.glide = to;
@@ -1090,7 +1121,7 @@ impl<S: Source> Engine<S> {
     #[allow(clippy::too_many_arguments)]
     fn answer(&mut self, p: &Params, damping: &[f32; KEYS], key_active: &[bool; KEYS], pedal: f32, bridge: &mut [f32], left: &mut [f32], right: &mut [f32]) {
         let level = self.glide[RESONANCE] * (1.0 + (self.glide[PEDAL_RESONANCE] - 1.0) * pedal);
-        let tuning = (p.fine_tune_cents, p.stretch);
+        let tuning = (finite_clamp(p.fine_tune_cents, -100.0, 100.0, 0.0), finite_clamp(p.stretch, 0.0, 2.0, 1.0));
         if self.tuned != tuning {
             for key in self.model.keys.clone() {
                 let ratio = exp2f((tuning.0 + tuning.1 * self.model.stretch[key]) / 1200.0);
@@ -1347,6 +1378,56 @@ mod tests {
             let should = partial_hz(&Model::oscairn(), key, partial);
             assert!((hz / should - 1.0).abs() < 1.0e-4, "key {key}: {hz} Hz, not {should}");
             assert!(turn.c[i].hypot(turn.s[i]) < 1.0);
+        }
+    }
+
+    #[test]
+    fn non_finite_params_and_invalid_rates_never_poison_audio() {
+        for rate in [0.0, -48_000.0, f64::NAN, f64::INFINITY] {
+            let mut e = Engine::new(prepare(&Model::oscairn(), rate));
+            let poison = Params {
+                level_db: f32::NAN,
+                polyphony: 0,
+                fine_tune_cents: f32::NAN,
+                velocity_curve: f32::INFINITY,
+                hardness: f32::NAN,
+                strike_point: f32::NEG_INFINITY,
+                knock_db: f32::NAN,
+                detune: f32::NAN,
+                decay: f32::NAN,
+                stretch: f32::NAN,
+                resonance_db: f32::NAN,
+                board_db: f32::NAN,
+                board_decay: f32::NAN,
+                width: f32::NAN,
+                lid: f32::NAN,
+                mic: 99,
+                pedal_resonance_db: f32::NAN,
+                half_pedal: f32::NAN,
+                soft_depth: f32::NAN,
+                damper_noise_db: f32::NAN,
+                pedal_noise_db: f32::NAN,
+                tone: f32::NAN,
+                low_db: f32::NAN,
+                mid_db: f32::NAN,
+                mid_hz: f32::NAN,
+                high_db: f32::NAN,
+            };
+            e.set_sustain(0.5, &poison);
+            e.set_soft(0.5);
+            e.strike(48, 0.8, &poison);
+            let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
+            e.render(&poison, &mut l, &mut r, |_, _| {});
+            assert!(l.iter().chain(&r).all(|x| x.is_finite()), "non-finite sample at rate={rate}");
+
+            // Recover cleanly on normal params without persistent NaN in state.
+            let normal = Params::default();
+            e.strike(48, 0.8, &normal);
+            l.fill(0.0);
+            r.fill(0.0);
+            e.render(&normal, &mut l, &mut r, |_, _| {});
+            assert!(l.iter().chain(&r).all(|x| x.is_finite()), "persistent NaN after recovery at rate={rate}");
+            assert!(l.iter().chain(&r).any(|x| x.abs() > 1.0e-5), "engine silent after recovery at rate={rate}");
         }
     }
 }
