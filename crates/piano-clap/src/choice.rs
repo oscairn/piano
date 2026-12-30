@@ -127,7 +127,8 @@ impl Choice {
             let rings = ring_budget();
             if let Ok((streamer, streams)) = Streamer::with_capacity(rings) {
                 self.stream_rings.store(streams.capacity(), Release);
-                // Publish `next_streamer` before `next_streams` so `take_streamer` sees both atomically.
+                // Publish `next_streamer` before `next_streams` so `take_streamer` sees both atomically
+                // without ever allocating or freeing a wrapper box on the audio thread.
                 free_ptr(self.next_streamer.swap(Box::into_raw(Box::new(streamer)), AcqRel));
                 free_ptr(self.next_streams.swap(Box::into_raw(Box::new(streams)), AcqRel));
                 self.streaming.store(true, Release);
@@ -197,9 +198,11 @@ impl Choice {
         }
         let streamer = self.next_streamer.swap(null_mut(), AcqRel);
         if streamer.is_null() {
+            // Return `streams` so the main thread frees it on `deactivate`, never on the audio thread.
+            self.next_streams.store(streams, Release);
             return None;
         }
-        // SAFETY: `choose` created both with `Box::into_raw` and published them before `streaming` was set.
+        // SAFETY: `choose` created both with `Box::into_raw` and published `next_streamer` before `next_streams`.
         Some(unsafe { (Box::from_raw(streamer), Box::from_raw(streams)) })
     }
     /// [audio-thread] A model to change to, once the last one given back was collected.
@@ -408,6 +411,9 @@ unsafe extern "C" fn create(_: *const clap_plugin_factory, host: *const clap_hos
 }
 
 unsafe extern "C" fn init(p: *const clap_plugin) -> bool {
+    if p.is_null() {
+        return false;
+    }
     // SAFETY: the host passes back our plugin (the calls below likewise); the SDK's init, on its own plugin.
     unsafe {
         let w = wrapped(p);
@@ -419,6 +425,9 @@ unsafe extern "C" fn init(p: *const clap_plugin) -> bool {
 }
 
 unsafe extern "C" fn destroy(p: *const clap_plugin) {
+    if p.is_null() {
+        return;
+    }
     // SAFETY: as init; called once, and `create` made both.
     unsafe {
         let w = Box::from_raw(p.cast_mut().cast::<Wrapped>());
@@ -429,6 +438,9 @@ unsafe extern "C" fn destroy(p: *const clap_plugin) {
 }
 
 unsafe extern "C" fn get_extension(p: *const clap_plugin, id: *const c_char) -> *const c_void {
+    if p.is_null() {
+        return null();
+    }
     // SAFETY: as init; the host's NUL-terminated id.
     unsafe {
         if !id.is_null() && CStr::from_ptr(id).to_bytes_with_nul() == sys::OSCAIRN_EXT_ITEM_CHOICE {
@@ -454,6 +466,9 @@ unsafe extern "C" fn set_item(
     message: *mut c_char,
     capacity: u32,
 ) -> bool {
+    if p.is_null() {
+        return false;
+    }
     // SAFETY: as init; the host's strings and item, for this call.
     let (choice, known, item) = unsafe { (&wrapped(p).choice, is(picker, MODEL_PICKER) && is(type_, model::FORMAT), item.as_ref()) };
     let chosen = || {
@@ -483,6 +498,9 @@ unsafe extern "C" fn set_item(
 }
 
 unsafe extern "C" fn get_item(p: *const clap_plugin, picker: *const c_char, id: *mut c_char, sha256: *mut c_char) -> bool {
+    if p.is_null() {
+        return false;
+    }
     // SAFETY: as set_item.
     let (choice, known) = unsafe { (&wrapped(p).choice, is(picker, MODEL_PICKER)) };
     let chosen = choice.chosen();
@@ -585,5 +603,17 @@ mod tests {
         assert_eq!(get("c", "gone"), (true, 0.0, item("c", "gone")));
         assert_eq!(get("broken", "x"), (true, 0.0, item("broken", "x")));
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn ffi_callbacks_reject_null_plugin_pointer() {
+        // SAFETY: testing explicit null-pointer guards in our CLAP FFI wrappers.
+        unsafe {
+            assert!(!init(null()));
+            destroy(null());
+            assert!(get_extension(null(), sys::OSCAIRN_EXT_ITEM_CHOICE.as_ptr().cast()).is_null());
+            assert!(!set_item(null(), null(), null(), null(), null_mut(), 0));
+            assert!(!get_item(null(), null(), null_mut(), null_mut()));
+        }
     }
 }
