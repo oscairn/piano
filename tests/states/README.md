@@ -14,6 +14,7 @@ The `oscairn/packages` `state-check` job plays these same files against publishe
 - `0.3.2`: v0.3.2 release (26 parameters; model format 2).
 - `0.4.0`: v0.4.0 release (`oscairn/samplepack` disk streaming; 26 parameters; model format 2).
 - `0.4.1`: v0.4.1 release (per-sample streaming, configurable ring pool, and ring-aware voice stealing; 26 parameters; model format 2).
+- `0.4.2`: v0.4.2 release (`oscairn/samplepack@ff5e3888` `OSCAIRN_MAX_STREAM_RINGS=0` uncapped ring pool; 26 parameters; model format 2).
 
 ## The files
 
