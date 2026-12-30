@@ -1769,3 +1769,34 @@ fn bench_per_sample_streaming_and_high_polyphony() {
         drop(streamer);
     }
 }
+
+#[test]
+fn corrupted_or_empty_id_state_is_rejected_without_clobbering_previous_choice() {
+    let folder = Folder::new("corrupt-state");
+    let small = folder.model("com.example.small");
+    let mut r = Rig::new();
+    r.choose(MODEL_PICKER, model::FORMAT, Some(&small)).unwrap();
+    let expected = Some(("com.example.small".into(), "a".repeat(64)));
+    assert_eq!(r.chosen(), expected);
+    let valid_state = r.h.save().unwrap();
+    let header_len = valid_state.iter().position(|&b| b == b'{').expect("saved state has JSON body");
+
+    // Empty id in JSON body must be rejected and leave the previous choice intact.
+    let mut empty_id = valid_state[..header_len].to_vec();
+    empty_id.extend_from_slice(format!(r#"{{"picker":"{MODEL_PICKER}","type":"{}","id":"","sha256":"aaa"}}"#, model::FORMAT).as_bytes());
+    assert!(!r.h.load(&empty_id), "empty id state should be rejected");
+    assert_eq!(r.chosen(), expected);
+
+    // Control characters in id must be rejected.
+    let mut ctrl_id = valid_state[..header_len].to_vec();
+    ctrl_id.extend_from_slice(format!(r#"{{"picker":"{MODEL_PICKER}","type":"{}","id":"bad\nid","sha256":"aaa"}}"#, model::FORMAT).as_bytes());
+    assert!(!r.h.load(&ctrl_id), "control-char id state should be rejected");
+    assert_eq!(r.chosen(), expected);
+
+    // Oversized body must be rejected.
+    let mut huge = valid_state[..header_len].to_vec();
+    huge.extend(std::iter::repeat_n(b' ', 8192));
+    huge.extend_from_slice(&valid_state[header_len..]);
+    assert!(!r.h.load(&huge), "oversized state body should be rejected");
+    assert_eq!(r.chosen(), expected);
+}

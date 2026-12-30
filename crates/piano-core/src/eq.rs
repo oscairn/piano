@@ -32,6 +32,9 @@ impl Band {
     }
     /// `side` is 1 for the low shelf and -1 for the high one.
     fn shelf(&mut self, hz: f32, db: f32, side: f32, rate: f32) {
+        let max_hz = (0.45 * rate).max(10.0);
+        let hz = if hz.is_finite() { hz.clamp(10.0, max_hz) } else { max_hz.min(1000.0) };
+        let db = if db.is_finite() { db.clamp(-48.0, 48.0) } else { 0.0 };
         let a = exp2f(db * 0.083_048_2);
         let (sin, cos) = (sinf(TAU * hz / rate), side * cosf(TAU * hz / rate));
         let k = sqrtf(a) * SQRT_2 * sin;
@@ -42,6 +45,9 @@ impl Band {
         );
     }
     fn bell(&mut self, hz: f32, db: f32, rate: f32) {
+        let max_hz = (0.45 * rate).max(10.0);
+        let hz = if hz.is_finite() { hz.clamp(10.0, max_hz) } else { max_hz.min(1000.0) };
+        let db = if db.is_finite() { db.clamp(-48.0, 48.0) } else { 0.0 };
         let a = exp2f(db * 0.083_048_2);
         let (sin, cos) = (sinf(TAU * hz / rate), cosf(TAU * hz / rate));
         let alpha = sin / 1.6;

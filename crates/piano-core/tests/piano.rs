@@ -940,3 +940,82 @@ fn stereo_soundstage_spreads_keys_and_collapses_cleanly_to_mono() {
     let sum: Vec<f32> = sl.iter().zip(&sr).map(|(l, r)| 0.5 * (l + r)).collect();
     assert!(db(rms(&sum) / rms(&ml)).abs() < 1.5, "mono sum shifted by {:.2} dB", db(rms(&sum) / rms(&ml)));
 }
+
+#[test]
+fn render_handles_zero_one_large_and_mismatched_buffer_lengths() {
+    let mut e = Engine::new(prepare(&Model::oscairn(), RATE));
+    let p = Params::default();
+    e.strike(C4, 0.8, &p);
+
+    // Zero-length block.
+    e.render(&p, &mut [], &mut [], |_, _| {});
+
+    // 1-sample blocks.
+    for _ in 0..32 {
+        let (mut l, mut r) = ([0.0; 1], [0.0; 1]);
+        e.render(&p, &mut l, &mut r, |_, _| {});
+        assert!(l[0].is_finite() && r[0].is_finite());
+    }
+
+    // Mismatched L/R buffer lengths must never panic and must zero any excess tail.
+    let mut l = vec![1.0; 100];
+    let mut r = vec![1.0; 37];
+    e.render(&p, &mut l, &mut r, |_, _| {});
+    assert!(l.iter().all(|x| x.is_finite()) && r.iter().all(|x| x.is_finite()));
+    assert!(l[37..].iter().all(|x| *x == 0.0));
+
+    let mut l = vec![1.0; 23];
+    let mut r = vec![1.0; 90];
+    e.render(&p, &mut l, &mut r, |_, _| {});
+    assert!(l.iter().all(|x| x.is_finite()) && r.iter().all(|x| x.is_finite()));
+    assert!(r[23..].iter().all(|x| *x == 0.0));
+
+    // Large block (4096).
+    let (mut l, mut r) = (vec![0.0; 4096], vec![0.0; 4096]);
+    e.render(&p, &mut l, &mut r, |_, _| {});
+    assert!(l.iter().all(|x| x.is_finite()) && r.iter().all(|x| x.is_finite()));
+}
+
+#[test]
+fn extreme_sample_rates_and_board_decay_stay_finite_and_stable() {
+    for rate in [8_000.0, 44_100.0, 48_000.0, 96_000.0, 192_000.0, 384_000.0] {
+        let mut e = Engine::new(prepare(&Model::oscairn(), rate));
+        // Mid EQ at 4000 Hz (Nyquist at 8 kHz), extreme board_decay & decay.
+        let p = Params { mid_hz: 4000.0, mid_db: 12.0, low_db: 12.0, high_db: 12.0, board_decay: 0.0, decay: 0.0, mic: 1, ..Params::default() };
+        e.strike(A0, 0.9, &p);
+        e.strike(C4, 0.9, &p);
+        e.strike(96, 0.9, &p);
+        let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+        for _ in 0..8 {
+            e.render(&p, &mut l, &mut r, |_, _| {});
+            assert!(l.iter().chain(&r).all(|x| x.is_finite() && x.abs() < 100.0), "unstable output at {rate} Hz");
+        }
+    }
+}
+
+#[test]
+fn non_finite_inputs_do_not_poison_engine_state() {
+    let mut e = Engine::new(prepare(&Model::oscairn(), RATE));
+    let p = Params::default();
+    e.set_sustain(f32::NAN, &p);
+    e.set_sustain(f32::INFINITY, &p);
+    e.set_soft(f32::NAN);
+    e.set_soft(10.0);
+    let slot = e.strike(C4, f32::NAN, &p);
+    e.set_voice_volume(slot, f32::NAN);
+    e.set_voice_volume(slot, f32::INFINITY);
+    e.set_voice_volume(slot, -5.0);
+    let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
+    e.render(&p, &mut l, &mut r, |_, _| {});
+    assert!(l.iter().chain(&r).all(|x| x.is_finite()), "NaN/Inf leaked into audio output");
+    e.release(C4, &p);
+    e.set_sustain(0.0, &p);
+    for _ in 0..1000 {
+        e.render(&p, &mut l, &mut r, |_, _| {});
+        assert!(l.iter().chain(&r).all(|x| x.is_finite()));
+        if e.is_silent() {
+            break;
+        }
+    }
+    assert!(e.is_silent(), "engine failed to return to silence after non-finite inputs");
+}

@@ -41,12 +41,12 @@ pub fn madd(a: f32, b: f32, c: f32) -> f32 {
     return a * b + c;
 }
 
-/// Decibels to a gain; -60 dB and below is off, as the level parameters say.
+/// Decibels to a gain; -60 dB and below (or NaN) is off, as the level parameters say.
 #[inline]
 pub fn gain(db: f32) -> f32 {
-    if db <= -60.0 {
+    if db.is_nan() || db <= -60.0 {
         0.0
     } else {
-        exp2f(db * 0.166_096_4)
+        exp2f(db.min(60.0) * 0.166_096_4)
     }
 }

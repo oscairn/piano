@@ -46,6 +46,7 @@ impl Piano {
         notes.iter().enumerate().filter(move |(_, n)| n.is_some_and(|n| matches(&n, &asked))).map(|(slot, _)| slot)
     }
     fn controller(engine: &mut Engine<AnySource>, number: u8, value: u8, p: &oscairn_piano_core::Params) {
+        let value = value.min(127);
         let position = f32::from(value) / 127.0;
         match number {
             64 => engine.set_sustain(position, p),
@@ -208,16 +209,10 @@ impl Plugin for Piano {
         }
     }
     fn load(&mut self, _version: u32, body: &[u8], _params: &Params) -> Result<(), String> {
-        if body.is_empty() {
-            self.choice.choose(Chosen::oscairn());
-            return Ok(());
+        match parse_state_body(body)? {
+            None => self.choice.choose(Chosen::oscairn()),
+            Some(item) => self.choice.restore(item),
         }
-        let v: Value = serde_json::from_slice(body).map_err(|e| format!("the saved model choice is not JSON: {e}"))?;
-        let field = |name: &str| v[name].as_str().filter(|s| s.len() <= 64).ok_or_else(|| format!("the saved model choice has no {name}"));
-        if (field("picker")?, field("type")?) != (MODEL_PICKER, model::FORMAT) {
-            return Err("the saved model choice is for another picker".into());
-        }
-        self.choice.restore(Item { id: field("id")?.to_owned(), sha256: field("sha256")?.to_owned() });
         Ok(())
     }
     fn assets(&self, out: &mut Vec<Asset>) {
@@ -253,5 +248,48 @@ impl Plugin for Piano {
             n += 1;
         }
         n
+    }
+}
+
+fn parse_state_body(body: &[u8]) -> Result<Option<Item>, String> {
+    const MAX_STATE_BODY: usize = 4096;
+    if body.is_empty() {
+        return Ok(None);
+    }
+    if body.len() > MAX_STATE_BODY {
+        return Err("the saved model choice is too large".into());
+    }
+    let v: Value = serde_json::from_slice(body).map_err(|e| format!("the saved model choice is not JSON: {e}"))?;
+    let field = |name: &str| {
+        v[name].as_str().filter(|s| s.len() <= 64 && !s.chars().any(char::is_control)).ok_or_else(|| format!("the saved model choice has no {name}"))
+    };
+    if (field("picker")?, field("type")?) != (MODEL_PICKER, model::FORMAT) {
+        return Err("the saved model choice is for another picker".into());
+    }
+    let id = field("id")?;
+    if id.is_empty() {
+        return Err("the saved model choice has an empty id".into());
+    }
+    Ok(Some(Item { id: id.to_owned(), sha256: field("sha256")?.to_owned() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_state_body_rejects_empty_id_control_chars_and_oversized_body() {
+        assert_eq!(parse_state_body(b""), Ok(None));
+        let good = format!(r#"{{"picker":"{MODEL_PICKER}","type":"{}","id":"com.example.a","sha256":"abc"}}"#, model::FORMAT);
+        assert_eq!(parse_state_body(good.as_bytes()), Ok(Some(Item { id: "com.example.a".into(), sha256: "abc".into() })));
+
+        let empty_id = format!(r#"{{"picker":"{MODEL_PICKER}","type":"{}","id":"","sha256":"abc"}}"#, model::FORMAT);
+        assert!(parse_state_body(empty_id.as_bytes()).is_err());
+
+        let ctrl_id = format!(r#"{{"picker":"{MODEL_PICKER}","type":"{}","id":"bad\nid","sha256":"abc"}}"#, model::FORMAT);
+        assert!(parse_state_body(ctrl_id.as_bytes()).is_err());
+
+        let huge = format!("{}{good}", " ".repeat(5000));
+        assert!(parse_state_body(huge.as_bytes()).is_err());
     }
 }
