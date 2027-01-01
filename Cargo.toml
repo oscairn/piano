@@ -12,7 +12,7 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 # The SDK, pinned to the commit of oscairn/oscairn's main that oscairn/effects uses.
-oscairn-plugin = { git = "https://github.com/oscairn/oscairn", rev = "f04b9455f49206656079f952cb52c6675ab9a90a" }
+oscairn-plugin = { git = "https://github.com/oscairn/oscairn", rev = "489b89d7946e503361d3499258d3b9bee93950cb" }
 # Sample storage and pack/waveform reading, from oscairn/samplepack.
 oscairn-sample-playback = { git = "https://github.com/oscairn/samplepack", rev = "d18e3b87255794b9b0696fb271105c192e113fa6", default-features = false }
 oscairn-sample-io = { git = "https://github.com/oscairn/samplepack", rev = "d18e3b87255794b9b0696fb271105c192e113fa6" }
