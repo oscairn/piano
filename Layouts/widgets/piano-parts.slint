@@ -1,333 +1,251 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Shared visual primitives for the Oscairn Piano Overview widget (widget API 1).
-
 export component Drag {
-    in property <float> val;
-    callback hit();
-    callback moved-to(float);
-    callback done();
-    property <float> v0;
+  in property <float> val;
+  callback hit();
+  callback moved-to(float);
+  callback done();
+  property <float> v0;
+  width: 100%; height: 100%;
+  TouchArea {
     width: 100%; height: 100%;
-    TouchArea {
-        width: 100%; height: 100%;
-        pointer-event(e) => {
-            if (e.kind == PointerEventKind.down) { v0 = root.val; root.hit(); }
-            else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) { root.done(); }
-        }
-        moved => { root.moved-to(max(0, min(1, v0 + (self.mouse-x - self.pressed-x) / max(36px, parent.width)))); }
+    pointer-event(e) => {
+      if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { v0 = root.val; root.hit(); }
+      else if ((e.kind == PointerEventKind.up && e.button == PointerEventButton.left) || e.kind == PointerEventKind.cancel) { root.done(); }
     }
+    moved => {
+      if (self.pressed) {
+        root.moved-to(clamp(
+          v0 + (abs(self.mouse-x - self.pressed-x) >= abs(self.mouse-y - self.pressed-y)
+            ? (self.mouse-x - self.pressed-x) / max(36px, parent.width)
+            : -(self.mouse-y - self.pressed-y) / max(36px, parent.height)),
+          0, 1));
+      }
+    }
+  }
 }
-
 export component Bar inherits Rectangle {
-    in property <float> val;
-    in property <color> fill;
-    in property <color> track;
-    background: track; border-radius: self.height / 2; clip: true;
-    Rectangle { x: 0; y: 0; width: parent.width * max(0, min(1, root.val)); height: 100%; background: root.fill; border-radius: parent.border-radius; }
+  in property <float> val;
+  in property <color> fill;
+  in property <color> track;
+  background: track; border-radius: self.height / 2; clip: true;
+  Rectangle { x: 0; y: 0; width: parent.width * max(0, min(1, root.val)); height: 100%; background: root.fill; border-radius: parent.border-radius; }
 }
-
 export component Arrow {
-    in property <length> lx; in property <length> ly; in property <length> lw; in property <color> ink;
-    x: lx; y: ly - 4px; width: max(6px, lw); height: 8px;
-    Rectangle { x: 0; y: 3px; width: max(1px, parent.width - 4px); height: 2px; background: ink; }
-    Path {
-        x: max(0px, parent.width - 6px); y: 0; width: 6px; height: 8px; fill: ink;
-        viewbox-width: 6; viewbox-height: 8;
-        MoveTo { x: 0; y: 1; } LineTo { x: 6; y: 4; } LineTo { x: 0; y: 7; } Close {}
-    }
+  in property <length> lx; in property <length> ly; in property <length> lw; in property <color> ink;
+  x: lx; y: ly - 4px; width: max(6px, lw); height: 8px;
+  Rectangle { x: 0; y: 3px; width: max(1px, parent.width - 4px); height: 2px; background: ink; }
+  Path {
+    x: max(0px, parent.width - 6px); y: 0; width: 6px; height: 8px; fill: ink;
+    viewbox-width: 6; viewbox-height: 8;
+    MoveTo { x: 0; y: 1; } LineTo { x: 6; y: 4; } LineTo { x: 0; y: 7; } Close {}
+  }
 }
-
 export component Kv inherits Rectangle {
-    in property <string> k; in property <string> v;
-    in property <color> kc; in property <color> vc;
-    in property <length> fs; in property <int> vw: 700;
-    Text { x: 0; width: parent.width * 0.50; height: 100%; text: root.k; color: root.kc; font-size: root.fs; vertical-alignment: center; }
-    Text { x: parent.width * 0.40; width: parent.width * 0.60; height: 100%; text: root.v; color: root.vc; font-size: root.fs; font-weight: root.vw; horizontal-alignment: right; vertical-alignment: center; }
+  in property <string> k; in property <string> v;
+  in property <color> kc; in property <color> vc;
+  in property <length> fs; in property <int> vw: 700;
+  Text { x: 0; width: parent.width * 0.50; height: 100%; text: root.k; color: root.kc; font-size: root.fs; vertical-alignment: center; }
+  Text { x: parent.width * 0.40; width: parent.width * 0.60; height: 100%; text: root.v; color: root.vc; font-size: root.fs; font-weight: root.vw; horizontal-alignment: right; vertical-alignment: center; }
 }
-
-// Smooth Hammer Voicing & Velocity response curve with strike-point marker.
 export component VoicingCurve inherits Rectangle {
-    in property <float> hardness; // 0..1 (-100%..+100%)
-    in property <float> velcurve; // 0..1 (-100%..+100%)
-    in property <float> strike;   // 0..1 (50%..200%)
-    in property <color> ink;
-    in property <color> bg;
-    in property <color> brd;
-    in property <color> dot-ink;
-
-    background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
-
-    property <float> pw: max(10, self.width / 1px);
-    property <float> ph: max(10, self.height / 1px);
-    // Curve shaping: velcurve bends midpoint, hardness lifts upper brightness
-    property <float> bend: (velcurve - 0.5) * 1.15;
-    property <float> lift: (hardness - 0.5) * 0.42;
-    property <float> y0: ph * 0.88;
-    property <float> y1: ph * max(0.08, min(0.42, 0.22 - lift));
-    property <float> c1x: pw * 0.34;
-    property <float> c1y: ph * max(0.14, min(0.92, 0.66 + bend * 0.42 - lift * 0.35));
-    property <float> c2x: pw * 0.68;
-    property <float> c2y: ph * max(0.10, min(0.84, 0.36 + bend * 0.36 - lift * 0.55));
-    // Strike point indicator position along curve
-    property <float> su: max(0.14, min(0.86, 0.22 + strike * 0.56));
-    property <float> sy: (1 - su) * (1 - su) * (1 - su) * y0 + 3 * (1 - su) * (1 - su) * su * c1y + 3 * (1 - su) * su * su * c2y + su * su * su * y1;
-
-    // Subtle reference grid
-    Rectangle { x: 0; y: parent.height * 0.5; width: 100%; height: 1px; background: brd.with-alpha(0.5); }
-    Rectangle { x: parent.width * 0.5; y: 0; width: 1px; height: 100%; background: brd.with-alpha(0.5); }
-    // Linear reference diagonal
-    Path {
-        width: 100%; height: 100%; stroke: brd; stroke-width: 1px;
-        viewbox-width: pw; viewbox-height: ph;
-        MoveTo { x: 4; y: ph * 0.88; }
-        LineTo { x: pw - 4; y: ph * 0.18; }
-    }
-    // Filled area under voicing curve
-    Path {
-        width: 100%; height: 100%; fill: ink.with-alpha(0.20);
-        viewbox-width: pw; viewbox-height: ph;
-        MoveTo { x: 4; y: ph; }
-        LineTo { x: 4; y: y0; }
-        CubicTo { control-1-x: c1x; control-1-y: c1y; control-2-x: c2x; control-2-y: c2y; x: pw - 4; y: y1; }
-        LineTo { x: pw - 4; y: ph; }
-        Close {}
-    }
-    // Smooth voicing stroke
-    Path {
-        width: 100%; height: 100%; stroke: ink; stroke-width: 2px;
-        viewbox-width: pw; viewbox-height: ph;
-        MoveTo { x: 4; y: y0; }
-        CubicTo { control-1-x: c1x; control-1-y: c1y; control-2-x: c2x; control-2-y: c2y; x: pw - 4; y: y1; }
-    }
-    // Strike point dot
-    Rectangle {
-        x: su * parent.width - 4px; y: (sy / ph) * parent.height - 4px;
-        width: 8px; height: 8px; border-radius: 4px;
-        background: ink; border-width: 1.5px; border-color: dot-ink;
-    }
+  in property <float> hardness; // 0..1 (-100%..+100%)
+  in property <float> velcurve; // 0..1 (-100%..+100%)
+  in property <float> strike;   // 0..1 (50%..200%)
+  in property <color> ink;
+  in property <color> bg;
+  in property <color> brd;
+  in property <color> dot-ink;
+  background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
+  property <float> pw: max(10, self.width / 1px);
+  property <float> ph: max(10, self.height / 1px);
+  property <float> bend: (velcurve - 0.5) * 1.15;
+  property <float> lift: (hardness - 0.5) * 0.42;
+  property <float> y0: ph * 0.88;
+  property <float> y1: ph * max(0.08, min(0.42, 0.22 - lift));
+  property <float> c1x: pw * 0.34;
+  property <float> c1y: ph * max(0.14, min(0.92, 0.66 + bend * 0.42 - lift * 0.35));
+  property <float> c2x: pw * 0.68;
+  property <float> c2y: ph * max(0.10, min(0.84, 0.36 + bend * 0.36 - lift * 0.55));
+  property <float> su: max(0.14, min(0.86, 0.22 + strike * 0.56));
+  property <float> sy: (1 - su) * (1 - su) * (1 - su) * y0 + 3 * (1 - su) * (1 - su) * su * c1y + 3 * (1 - su) * su * su * c2y + su * su * su * y1;
+  Rectangle { x: 0; y: parent.height * 0.5; width: 100%; height: 1px; background: brd.with-alpha(0.5); }
+  Rectangle { x: parent.width * 0.5; y: 0; width: 1px; height: 100%; background: brd.with-alpha(0.5); }
+  Path {
+    width: 100%; height: 100%; fit: preserve; stroke: brd; stroke-width: 1px; stroke-line-join: round; stroke-line-cap: round; viewbox-x: 0; viewbox-y: 0; viewbox-width: pw; viewbox-height: ph;
+    MoveTo { x: 4; y: ph * 0.88; } LineTo { x: pw - 4; y: ph * 0.18; }
+  }
+  Path {
+    width: 100%; height: 100%; fit: preserve; fill: ink.with-alpha(0.20); stroke: transparent; stroke-width: 2px; stroke-line-join: round; stroke-line-cap: round; viewbox-x: 0; viewbox-y: 0; viewbox-width: pw; viewbox-height: ph;
+    MoveTo { x: 4; y: ph; } LineTo { x: 4; y: y0; }
+    CubicTo { control-1-x: c1x; control-1-y: c1y; control-2-x: c2x; control-2-y: c2y; x: pw - 4; y: y1; }
+    LineTo { x: pw - 4; y: ph; } Close {}
+  }
+  Path {
+    width: 100%; height: 100%; fit: preserve; stroke: ink; stroke-width: 2px; stroke-line-join: round; stroke-line-cap: round; viewbox-x: 0; viewbox-y: 0; viewbox-width: pw; viewbox-height: ph;
+    MoveTo { x: 4; y: y0; }
+    CubicTo { control-1-x: c1x; control-1-y: c1y; control-2-x: c2x; control-2-y: c2y; x: pw - 4; y: y1; }
+  }
+  Rectangle {
+    x: su * parent.width - 4px; y: (sy / ph) * parent.height - 4px;
+    width: 8px; height: 8px; border-radius: 4px;
+    background: ink; border-width: 1.5px; border-color: dot-ink;
+  }
 }
-
-// Interactive Grand Piano Lid visual: side profile with hinged lid, prop stick, and radiation arcs.
 export component LidVisual inherits Rectangle {
-    in property <float> lid;      // 0..1 (0% closed .. 100% full stick)
-    in property <color> ink;
-    in property <color> bg;
-    in property <color> brd;
-    in property <color> body;
-
-    background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
-
-    property <float> pw: max(10, self.width / 1px);
-    property <float> ph: max(10, self.height / 1px);
-    property <float> hinge-x: pw * 0.14;
-    property <float> rim-y: ph * 0.68;
-    property <float> rim-r: pw * 0.86;
-    property <float> lid-len: rim-r - hinge-x;
-    // Angle from 0 (closed) to 0.56 rad (~32 deg full stick)
-    property <float> ang: max(0, min(1, lid)) * 0.56;
-    property <float> tip-x: hinge-x + lid-len * Math.cos(ang * 1rad);
-    property <float> tip-y: rim-y - lid-len * Math.sin(ang * 1rad) * (ph / max(1, pw)) * 1.35;
-    property <float> stick-bx: hinge-x + lid-len * 0.72;
-    property <float> stick-tx: hinge-x + lid-len * 0.72 * Math.cos(ang * 1rad);
-    property <float> stick-ty: rim-y - lid-len * 0.72 * Math.sin(ang * 1rad) * (ph / max(1, pw)) * 1.35;
-
-    // Acoustic glow wedge under open lid
-    Path {
-        visible: lid > 0.04;
-        width: 100%; height: 100%; fill: ink.with-alpha(0.10 + lid * 0.12);
-        viewbox-width: pw; viewbox-height: ph;
-        MoveTo { x: hinge-x; y: rim-y; }
-        LineTo { x: tip-x; y: tip-y; }
-        LineTo { x: rim-r; y: rim-y; }
-        Close {}
-    }
-    // Sound radiation arcs when lid is open
-    Path {
-        visible: lid > 0.15;
-        width: 100%; height: 100%; stroke: ink.with-alpha(0.28 + lid * 0.30); stroke-width: 1.5px;
-        viewbox-width: pw; viewbox-height: ph;
-        MoveTo { x: tip-x + 3; y: tip-y + (rim-y - tip-y) * 0.25; }
-        QuadraticTo { control-x: tip-x + 12; control-y: (tip-y + rim-y) * 0.52; x: rim-r + 2; y: rim-y - 2; }
-    }
-    // Piano body / rim silhouette
-    Path {
-        width: 100%; height: 100%; fill: body; stroke: brd; stroke-width: 1.2px;
-        viewbox-width: pw; viewbox-height: ph;
-        MoveTo { x: hinge-x - 2; y: rim-y; }
-        LineTo { x: rim-r; y: rim-y; }
-        LineTo { x: rim-r; y: ph * 0.84; }
-        LineTo { x: pw * 0.28; y: ph * 0.84; }
-        LineTo { x: pw * 0.24; y: ph * 0.90; }
-        LineTo { x: hinge-x - 2; y: ph * 0.90; }
-        Close {}
-    }
-    // Harp / string bed accent inside rim
-    Rectangle {
-        x: parent.width * 0.16; y: parent.height * 0.73;
-        width: parent.width * 0.66; height: 2px;
-        background: ink.with-alpha(0.55); border-radius: 1px;
-    }
-    // Prop stick
-    Path {
-        visible: lid > 0.06;
-        width: 100%; height: 100%; stroke: ink.with-alpha(0.75); stroke-width: 1.5px;
-        viewbox-width: pw; viewbox-height: ph;
-        MoveTo { x: stick-bx; y: rim-y; }
-        LineTo { x: stick-tx; y: stick-ty; }
-    }
-    // Hinged lid beam
-    Path {
-        width: 100%; height: 100%; stroke: ink; stroke-width: 2.6px;
-        viewbox-width: pw; viewbox-height: ph;
-        MoveTo { x: hinge-x; y: rim-y - 1; }
-        LineTo { x: tip-x; y: tip-y; }
-    }
-    // Hinge pivot dot
-    Rectangle {
-        x: (hinge-x / pw) * parent.width - 3px; y: (rim-y / ph) * parent.height - 3.5px;
-        width: 6px; height: 6px; border-radius: 3px; background: ink;
-    }
+  in property <float> lid;      // 0..1 (0% closed .. 100% full stick)
+  in property <color> ink;
+  in property <color> bg;
+  in property <color> brd;
+  in property <color> body;
+  background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
+  property <float> pw: max(10, self.width / 1px);
+  property <float> ph: max(10, self.height / 1px);
+  property <float> hinge-x: pw * 0.14;
+  property <float> rim-y: ph * 0.68;
+  property <float> rim-r: pw * 0.86;
+  property <float> lid-len: rim-r - hinge-x;
+  property <float> ang: max(0, min(1, lid)) * 0.56;
+  property <float> tip-x: hinge-x + lid-len * Math.cos(ang * 1rad);
+  property <float> tip-y: rim-y - lid-len * Math.sin(ang * 1rad) * (ph / max(1, pw)) * 1.35;
+  property <float> stick-bx: hinge-x + lid-len * 0.72;
+  property <float> stick-tx: hinge-x + lid-len * 0.72 * Math.cos(ang * 1rad);
+  property <float> stick-ty: rim-y - lid-len * 0.72 * Math.sin(ang * 1rad) * (ph / max(1, pw)) * 1.35;
+  Path {
+    visible: lid > 0.04; width: 100%; height: 100%; fit: preserve; fill: ink.with-alpha(0.10 + lid * 0.12); stroke: transparent; stroke-width: 2.6px; stroke-line-join: round; stroke-line-cap: round; viewbox-x: 0; viewbox-y: 0; viewbox-width: pw; viewbox-height: ph;
+    MoveTo { x: hinge-x; y: rim-y; } LineTo { x: tip-x; y: tip-y; } LineTo { x: rim-r; y: rim-y; } Close {}
+  }
+  Path {
+    visible: lid > 0.15; width: 100%; height: 100%; fit: preserve; stroke: ink.with-alpha(0.28 + lid * 0.30); stroke-width: 1.5px; stroke-line-join: round; stroke-line-cap: round; viewbox-x: 0; viewbox-y: 0; viewbox-width: pw; viewbox-height: ph;
+    MoveTo { x: tip-x + 3; y: tip-y + (rim-y - tip-y) * 0.25; }
+    QuadraticTo { control-x: tip-x + 12; control-y: (tip-y + rim-y) * 0.52; x: rim-r + 2; y: rim-y - 2; }
+  }
+  Path {
+    width: 100%; height: 100%; fit: preserve; fill: body; stroke: brd; stroke-width: 1.2px; stroke-line-join: round; stroke-line-cap: round; viewbox-x: 0; viewbox-y: 0; viewbox-width: pw; viewbox-height: ph;
+    MoveTo { x: hinge-x - 2; y: rim-y; } LineTo { x: rim-r; y: rim-y; } LineTo { x: rim-r; y: ph * 0.84; } LineTo { x: pw * 0.28; y: ph * 0.84; } LineTo { x: pw * 0.24; y: ph * 0.90; } LineTo { x: hinge-x - 2; y: ph * 0.90; } Close {}
+  }
+  Rectangle { x: parent.width * 0.16; y: parent.height * 0.73; width: parent.width * 0.66; height: 2px; background: ink.with-alpha(0.55); border-radius: 1px; }
+  Path {
+    visible: lid > 0.06; width: 100%; height: 100%; fit: preserve; stroke: ink.with-alpha(0.75); stroke-width: 1.5px; stroke-line-join: round; stroke-line-cap: round; viewbox-x: 0; viewbox-y: 0; viewbox-width: pw; viewbox-height: ph;
+    MoveTo { x: stick-bx; y: rim-y; } LineTo { x: stick-tx; y: stick-ty; }
+  }
+  Path {
+    width: 100%; height: 100%; fit: preserve; stroke: ink; stroke-width: 2.6px; stroke-line-join: round; stroke-line-cap: round; viewbox-x: 0; viewbox-y: 0; viewbox-width: pw; viewbox-height: ph;
+    MoveTo { x: hinge-x; y: rim-y - 1; } LineTo { x: tip-x; y: tip-y; }
+  }
+  Rectangle {
+    x: (hinge-x / pw) * parent.width - 3px; y: (rim-y / ph) * parent.height - 3.5px;
+    width: 6px; height: 6px; border-radius: 3px; background: ink;
+  }
 }
-
-// Smooth Soundboard & Duplex decay envelope curve.
 export component ResonanceCurve inherits Rectangle {
-    in property <float> board;  // 0..1 soundboard level
-    in property <float> decay;  // 0..1 board decay
-    in property <float> duplex; // 0..1 string/duplex resonance
-    in property <color> ink;
-    in property <color> duplex-ink;
-    in property <color> bg;
-    in property <color> brd;
-
-    background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
-
-    property <float> pw: max(10, self.width / 1px);
-    property <float> ph: max(10, self.height / 1px);
-    property <float> peak: ph * max(0.10, 0.86 - board * 0.72);
-    property <float> tail-x: pw * (0.36 + decay * 0.60);
-    property <float> dup-y: ph * max(0.18, 0.90 - duplex * 0.64);
-
-    Rectangle { x: 0; y: parent.height * 0.5; width: 100%; height: 1px; background: brd.with-alpha(0.45); }
-    // Soundboard envelope fill
-    Path {
-        width: 100%; height: 100%; fill: ink.with-alpha(0.20);
-        viewbox-width: pw; viewbox-height: ph;
-        MoveTo { x: 3; y: ph; }
-        LineTo { x: 3; y: ph * 0.86; }
-        QuadraticTo { control-x: pw * 0.08; control-y: peak; x: pw * 0.16; y: peak; }
-        CubicTo { control-1-x: pw * 0.34; control-1-y: peak + (ph - peak) * 0.55; control-2-x: tail-x * 0.78; control-2-y: ph * 0.88; x: tail-x; y: ph * 0.92; }
-        LineTo { x: pw - 3; y: ph * 0.94; }
-        LineTo { x: pw - 3; y: ph; }
-        Close {}
-    }
-    // Duplex shimmer harmonic curve
-    Path {
-        width: 100%; height: 100%; stroke: duplex-ink.with-alpha(0.75); stroke-width: 1.4px;
-        viewbox-width: pw; viewbox-height: ph;
-        MoveTo { x: 4; y: ph * 0.88; }
-        CubicTo { control-1-x: pw * 0.25; control-1-y: dup-y; control-2-x: pw * 0.58; control-2-y: dup-y + (ph - dup-y) * 0.55; x: pw - 4; y: ph * 0.92; }
-    }
-    // Soundboard main stroke
-    Path {
-        width: 100%; height: 100%; stroke: ink; stroke-width: 2px;
-        viewbox-width: pw; viewbox-height: ph;
-        MoveTo { x: 3; y: ph * 0.86; }
-        QuadraticTo { control-x: pw * 0.08; control-y: peak; x: pw * 0.16; y: peak; }
-        CubicTo { control-1-x: pw * 0.34; control-1-y: peak + (ph - peak) * 0.55; control-2-x: tail-x * 0.78; control-2-y: ph * 0.88; x: tail-x; y: ph * 0.92; }
-        LineTo { x: pw - 3; y: ph * 0.94; }
-    }
+  in property <float> board;  // 0..1 soundboard level
+  in property <float> decay;  // 0..1 board decay
+  in property <float> duplex; // 0..1 string/duplex resonance
+  in property <color> ink;
+  in property <color> duplex-ink;
+  in property <color> bg;
+  in property <color> brd;
+  background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
+  property <float> pw: max(10, self.width / 1px);
+  property <float> ph: max(10, self.height / 1px);
+  property <float> peak: ph * max(0.10, 0.86 - board * 0.72);
+  property <float> tail-x: pw * (0.36 + decay * 0.60);
+  property <float> dup-y: ph * max(0.18, 0.90 - duplex * 0.64);
+  Rectangle { x: 0; y: parent.height * 0.5; width: 100%; height: 1px; background: brd.with-alpha(0.45); }
+  Path {
+    width: 100%; height: 100%; fit: preserve; fill: ink.with-alpha(0.20); stroke: transparent; stroke-width: 2px; stroke-line-join: round; stroke-line-cap: round; viewbox-x: 0; viewbox-y: 0; viewbox-width: pw; viewbox-height: ph;
+    MoveTo { x: 3; y: ph; } LineTo { x: 3; y: ph * 0.86; }
+    QuadraticTo { control-x: pw * 0.08; control-y: peak; x: pw * 0.16; y: peak; }
+    CubicTo { control-1-x: pw * 0.34; control-1-y: peak + (ph - peak) * 0.55; control-2-x: tail-x * 0.78; control-2-y: ph * 0.88; x: tail-x; y: ph * 0.92; }
+    LineTo { x: pw - 3; y: ph * 0.94; } LineTo { x: pw - 3; y: ph; } Close {}
+  }
+  Path {
+    width: 100%; height: 100%; fit: preserve; stroke: duplex-ink.with-alpha(0.75); stroke-width: 1.4px; stroke-line-join: round; stroke-line-cap: round; viewbox-x: 0; viewbox-y: 0; viewbox-width: pw; viewbox-height: ph;
+    MoveTo { x: 4; y: ph * 0.88; }
+    CubicTo { control-1-x: pw * 0.25; control-1-y: dup-y; control-2-x: pw * 0.58; control-2-y: dup-y + (ph - dup-y) * 0.55; x: pw - 4; y: ph * 0.92; }
+  }
+  Path {
+    width: 100%; height: 100%; fit: preserve; stroke: ink; stroke-width: 2px; stroke-line-join: round; stroke-line-cap: round; viewbox-x: 0; viewbox-y: 0; viewbox-width: pw; viewbox-height: ph;
+    MoveTo { x: 3; y: ph * 0.86; }
+    QuadraticTo { control-x: pw * 0.08; control-y: peak; x: pw * 0.16; y: peak; }
+    CubicTo { control-1-x: pw * 0.34; control-1-y: peak + (ph - peak) * 0.55; control-2-x: tail-x * 0.78; control-2-y: ph * 0.88; x: tail-x; y: ph * 0.92; }
+    LineTo { x: pw - 3; y: ph * 0.94; }
+  }
 }
-
-// Smooth Tone & EQ tilt response curve (incorporates Tone, Low, High, and Lid roll-off).
 export component ToneCurve inherits Rectangle {
-    in property <float> tone; // 0..1
-    in property <float> low;  // 0..1
-    in property <float> high; // 0..1
-    in property <float> lid;  // 0..1
-    in property <color> ink;
-    in property <color> bg;
-    in property <color> brd;
-
-    background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
-
-    property <float> pw: max(10, self.width / 1px);
-    property <float> ph: max(10, self.height / 1px);
-    property <float> tilt: (tone - 0.5) * 0.72;
-    property <float> lo-y: ph * max(0.10, min(0.90, 0.52 + tilt * 0.70 - (low - 0.5) * 0.60));
-    property <float> mid-y: ph * 0.52;
-    property <float> hi-y: ph * max(0.10, min(0.90, 0.52 - tilt * 0.85 - (high - 0.5) * 0.65 + (1.0 - lid) * 0.32));
-
-    Rectangle { x: 0; y: parent.height * 0.5; width: 100%; height: 1px; background: brd.with-alpha(0.6); }
-    Path {
-        width: 100%; height: 100%; fill: ink.with-alpha(0.18);
-        viewbox-width: pw; viewbox-height: ph;
-        MoveTo { x: 3; y: ph; }
-        LineTo { x: 3; y: lo-y; }
-        CubicTo { control-1-x: pw * 0.34; control-1-y: lo-y; control-2-x: pw * 0.66; control-2-y: hi-y; x: pw - 3; y: hi-y; }
-        LineTo { x: pw - 3; y: ph; }
-        Close {}
-    }
-    Path {
-        width: 100%; height: 100%; stroke: ink; stroke-width: 2px;
-        viewbox-width: pw; viewbox-height: ph;
-        MoveTo { x: 3; y: lo-y; }
-        CubicTo { control-1-x: pw * 0.34; control-1-y: lo-y; control-2-x: pw * 0.66; control-2-y: hi-y; x: pw - 3; y: hi-y; }
-    }
+  in property <float> tone; // 0..1
+  in property <float> low;  // 0..1
+  in property <float> high; // 0..1
+  in property <float> lid;  // 0..1
+  in property <color> ink;
+  in property <color> bg;
+  in property <color> brd;
+  background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
+  property <float> pw: max(10, self.width / 1px);
+  property <float> ph: max(10, self.height / 1px);
+  property <float> tilt: (tone - 0.5) * 0.72;
+  property <float> lo-y: ph * max(0.10, min(0.90, 0.52 + tilt * 0.70 - (low - 0.5) * 0.60));
+  property <float> mid-y: ph * 0.52;
+  property <float> hi-y: ph * max(0.10, min(0.90, 0.52 - tilt * 0.85 - (high - 0.5) * 0.65 + (1.0 - lid) * 0.32));
+  Rectangle { x: 0; y: parent.height * 0.5; width: 100%; height: 1px; background: brd.with-alpha(0.6); }
+  Path {
+    width: 100%; height: 100%; fit: preserve; fill: ink.with-alpha(0.18); stroke: transparent; stroke-width: 2px; stroke-line-join: round; stroke-line-cap: round; viewbox-x: 0; viewbox-y: 0; viewbox-width: pw; viewbox-height: ph;
+    MoveTo { x: 3; y: ph; } LineTo { x: 3; y: lo-y; }
+    CubicTo { control-1-x: pw * 0.34; control-1-y: lo-y; control-2-x: pw * 0.66; control-2-y: hi-y; x: pw - 3; y: hi-y; }
+    LineTo { x: pw - 3; y: ph; } Close {}
+  }
+  Path {
+    width: 100%; height: 100%; fit: preserve; stroke: ink; stroke-width: 2px; stroke-line-join: round; stroke-line-cap: round; viewbox-x: 0; viewbox-y: 0; viewbox-width: pw; viewbox-height: ph;
+    MoveTo { x: 3; y: lo-y; }
+    CubicTo { control-1-x: pw * 0.34; control-1-y: lo-y; control-2-x: pw * 0.66; control-2-y: hi-y; x: pw - 3; y: hi-y; }
+  }
 }
-
-// Top-down Stereo Width & Mic Perspective stage visual.
 export component StageVisual inherits Rectangle {
-    in property <float> spread; // 0..1 (0%..200% stereo width)
-    in property <float> mic;    // 0..1 (Player=0, Close=0.33, Stage=0.67, Room=1.0)
-    in property <color> ink;
-    in property <color> bg;
-    in property <color> brd;
-    in property <color> body;
-    in property <color> dot-ink;
-
-    background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
-
-    property <float> pw: max(10, self.width / 1px);
-    property <float> ph: max(10, self.height / 1px);
-    property <float> cx: pw * 0.50;
-    property <float> py: ph * 0.82;
-    // Stereo fan half-width and mic distance
-    property <float> fan-x: pw * (0.06 + spread * 0.40);
-    property <float> fan-y: ph * (0.24 - spread * 0.08);
-    property <float> mic-y: ph * (0.64 - mic * 0.44);
-    property <float> mic-dx: pw * (0.09 + spread * 0.14 + mic * 0.08);
-
-    // Distance rings
-    Rectangle { x: (parent.width - parent.height * 0.85) / 2; y: parent.height * 0.40; width: parent.height * 0.85; height: parent.height * 0.85; border-radius: self.width / 2; border-width: 1px; border-color: brd.with-alpha(0.35); }
-    // Stereo width acoustic fan
-    Path {
-        width: 100%; height: 100%; fill: ink.with-alpha(0.18); stroke: ink.with-alpha(0.65); stroke-width: 1.4px;
-        viewbox-width: pw; viewbox-height: ph;
-        MoveTo { x: cx; y: py; }
-        LineTo { x: cx - fan-x; y: fan-y; }
-        QuadraticTo { control-x: cx; control-y: fan-y - ph * 0.10; x: cx + fan-x; y: fan-y; }
-        Close {}
-    }
-    // Stylized grand piano top-down silhouette at bottom center
-    Path {
-        width: 100%; height: 100%; fill: body; stroke: brd; stroke-width: 1.2px;
-        viewbox-width: pw; viewbox-height: ph;
-        MoveTo { x: cx - pw * 0.22; y: ph * 0.92; }
-        LineTo { x: cx + pw * 0.22; y: ph * 0.92; }
-        LineTo { x: cx + pw * 0.22; y: ph * 0.78; }
-        QuadraticTo { control-x: cx + pw * 0.12; control-y: ph * 0.72; x: cx + pw * 0.06; y: ph * 0.64; }
-        QuadraticTo { control-x: cx - pw * 0.06; control-y: ph * 0.58; x: cx - pw * 0.22; y: ph * 0.68; }
-        Close {}
-    }
-    // L / R microphone capsules
-    Rectangle {
-        x: ((cx - mic-dx) / pw) * parent.width - 4px; y: (mic-y / ph) * parent.height - 4px;
-        width: 8px; height: 8px; border-radius: 4px;
-        background: ink; border-width: 1.5px; border-color: dot-ink;
-    }
-    Rectangle {
-        x: ((cx + mic-dx) / pw) * parent.width - 4px; y: (mic-y / ph) * parent.height - 4px;
-        width: 8px; height: 8px; border-radius: 4px;
-        background: ink; border-width: 1.5px; border-color: dot-ink;
-    }
+  in property <float> spread; // 0..1 (0%..200% stereo width)
+  in property <float> mic;    // 0..1 (Player=0, Close=0.33, Stage=0.67, Room=1.0)
+  in property <color> ink;
+  in property <color> bg;
+  in property <color> brd;
+  in property <color> body;
+  in property <color> dot-ink;
+  background: bg; border-radius: 3px; border-width: 1px; border-color: brd; clip: true;
+  property <float> pw: max(10, self.width / 1px);
+  property <float> ph: max(10, self.height / 1px);
+  property <float> cx: pw * 0.50;
+  property <float> py: ph * 0.82;
+  property <float> fan-x: pw * (0.06 + spread * 0.40);
+  property <float> fan-y: ph * (0.24 - spread * 0.08);
+  property <float> mic-y: ph * (0.64 - mic * 0.44);
+  property <float> mic-dx: pw * (0.09 + spread * 0.14 + mic * 0.08);
+  Rectangle { x: (parent.width - parent.height * 0.85) / 2; y: parent.height * 0.40; width: parent.height * 0.85; height: parent.height * 0.85; border-radius: self.width / 2; border-width: 1px; border-color: brd.with-alpha(0.35); }
+  Path {
+    width: 100%; height: 100%; fit: preserve; fill: ink.with-alpha(0.18); stroke: ink.with-alpha(0.65); stroke-width: 1.4px;
+    stroke-line-join: round; stroke-line-cap: round;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: pw; viewbox-height: ph;
+    MoveTo { x: cx; y: py; }
+    LineTo { x: cx - fan-x; y: fan-y; }
+    QuadraticTo { control-x: cx; control-y: fan-y - ph * 0.10; x: cx + fan-x; y: fan-y; }
+    Close {}
+  }
+  Path {
+    width: 100%; height: 100%; fit: preserve; fill: body; stroke: brd; stroke-width: 1.2px;
+    stroke-line-join: round; stroke-line-cap: round;
+    viewbox-x: 0; viewbox-y: 0; viewbox-width: pw; viewbox-height: ph;
+    MoveTo { x: cx - pw * 0.22; y: ph * 0.92; }
+    LineTo { x: cx + pw * 0.22; y: ph * 0.92; }
+    LineTo { x: cx + pw * 0.22; y: ph * 0.78; }
+    QuadraticTo { control-x: cx + pw * 0.12; control-y: ph * 0.72; x: cx + pw * 0.06; y: ph * 0.64; }
+    QuadraticTo { control-x: cx - pw * 0.06; control-y: ph * 0.58; x: cx - pw * 0.22; y: ph * 0.68; }
+    Close {}
+  }
+  Rectangle {
+    x: ((cx - mic-dx) / pw) * parent.width - 4px; y: (mic-y / ph) * parent.height - 4px;
+    width: 8px; height: 8px; border-radius: 4px;
+    background: ink; border-width: 1.5px; border-color: dot-ink;
+  }
+  Rectangle {
+    x: ((cx + mic-dx) / pw) * parent.width - 4px; y: (mic-y / ph) * parent.height - 4px;
+    width: 8px; height: 8px; border-radius: 4px;
+    background: ink; border-width: 1.5px; border-color: dot-ink;
+  }
 }
